@@ -53,6 +53,7 @@ import androidx.media3.extractor.DtsUtil;
 import androidx.media3.extractor.Extractor;
 import androidx.media3.extractor.ExtractorInput;
 import androidx.media3.extractor.ExtractorOutput;
+import androidx.media3.extractor.ExtractorUtil;
 import androidx.media3.extractor.ExtractorsFactory;
 import androidx.media3.extractor.HevcConfig;
 import androidx.media3.extractor.MpegAudioUtil;
@@ -67,6 +68,7 @@ import androidx.media3.extractor.metadata.ThumbnailMetadata;
 import androidx.media3.extractor.text.SubtitleParser;
 import androidx.media3.extractor.text.SubtitleTranscodingExtractorOutput;
 import com.google.common.collect.ImmutableList;
+import java.io.EOFException;
 import java.io.IOException;
 import java.lang.annotation.Documented;
 import java.lang.annotation.Retention;
@@ -79,10 +81,12 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.UUID;
 import org.checkerframework.checker.nullness.qual.EnsuresNonNull;
 import org.checkerframework.checker.nullness.qual.MonotonicNonNull;
@@ -145,6 +149,7 @@ public class MatroskaExtractor implements Extractor {
   private static final String TAG = "MatroskaExtractor";
 
   private static final int UNSET_ENTRY_ID = -1;
+  private static final int MAX_FOLLOWED_SEEK_HEADS = 32;
 
   private static final int BLOCK_STATE_START = 0;
   private static final int BLOCK_STATE_HEADER = 1;
@@ -503,7 +508,13 @@ public class MatroskaExtractor implements Extractor {
   private long currentCueClusterPosition = C.INDEX_UNSET;
   private long currentCueRelativePosition = C.INDEX_UNSET;
   private int primarySeekTrackNumber = C.INDEX_UNSET;
+  private boolean seekForSeekHead;
+  private boolean expectingSeekHead;
+  private long seekHeadContentPosition = C.INDEX_UNSET;
+  private long seekPositionAfterReadingSeekHeads = C.INDEX_UNSET;
+  private final Set<Long> followedSeekHeadPositions = new HashSet<>();
   private boolean seekForCues;
+  private boolean expectingCues;
   private long cuesContentPosition = C.INDEX_UNSET;
   private long seekPositionAfterBuildingCues = C.INDEX_UNSET;
   private long tracksContentPosition = C.INDEX_UNSET;
@@ -646,7 +657,12 @@ public class MatroskaExtractor implements Extractor {
     // Cues elements will be ignored by the parsing logic.
     if (!sentSeekMap) {
       perTrackCues.clear();
+      // Restart the search for Cues, which re-reads the SeekHeads from the start of the file.
+      expectingSeekHead = false;
+      seekPositionAfterReadingSeekHeads = C.INDEX_UNSET;
+      followedSeekHeadPositions.clear();
     }
+    expectingCues = false;
     for (int i = 0; i < tracks.size(); i++) {
       tracks.valueAt(i).reset();
     }
@@ -663,12 +679,53 @@ public class MatroskaExtractor implements Extractor {
   @Override
   public final int read(ExtractorInput input, PositionHolder seekPosition) throws IOException {
     haveOutputSample = false;
+    if (expectingSeekHead) {
+      // Peek before clearing the flag, so that the check is repeated if the peek fails with an
+      // IOException and the read is retried.
+      boolean isSeekHead = peekIsElementWithId(input, ID_SEEK_HEAD);
+      expectingSeekHead = false;
+      if (!isSeekHead) {
+        // The position named by the last SeekHead does not hold a SeekHead. Reading on from here
+        // would skip or repeat parts of the file, so resume as if no SeekHead had been followed.
+        seekBackAfterReadingSeekHeads(seekPosition);
+        return Extractor.RESULT_SEEK;
+      }
+    }
+    if (expectingCues) {
+      // Peek before clearing the flag, so that the check is repeated if the peek fails with an
+      // IOException and the read is retried.
+      boolean isCues = peekIsElementWithId(input, ID_CUES);
+      expectingCues = false;
+      if (!isCues) {
+        // The position named by the SeekHead does not hold the Cues. Reading on from here would
+        // skip or repeat parts of the file, so go back and play it without seeking.
+        outputSeekMapFromCues();
+        seekPosition.position = seekPositionAfterBuildingCues;
+        seekPositionAfterBuildingCues = C.INDEX_UNSET;
+        return Extractor.RESULT_SEEK;
+      }
+    }
     boolean continueReading = true;
     while (continueReading && !haveOutputSample) {
-      continueReading = reader.read(input);
+      try {
+        continueReading = reader.read(input);
+      } catch (EOFException | ParserException e) {
+        if (!isReadingNamedSeekHead()) {
+          throw e;
+        }
+        continueReading = false;
+      }
+      if (!continueReading && isReadingNamedSeekHead()) {
+        // The SeekHead named by another SeekHead is cut short or malformed. It is only read to find
+        // the Cues, so resume as if no SeekHead had been followed.
+        reader.reset();
+        seekBackAfterReadingSeekHeads(seekPosition);
+        return Extractor.RESULT_SEEK;
+      }
       if (continueReading
-          && (maybeSeekForTracks(seekPosition, input.getPosition())
-              || maybeSeekForCues(seekPosition, input.getPosition()))) {
+          && (maybeSeekForSeekHead(seekPosition, input.getPosition(), input.getLength())
+              || maybeSeekForTracks(seekPosition, input.getPosition())
+              || maybeSeekForCues(seekPosition, input.getPosition(), input.getLength()))) {
         return Extractor.RESULT_SEEK;
       }
     }
@@ -841,6 +898,12 @@ public class MatroskaExtractor implements Extractor {
   protected void startMasterElement(int id, long contentPosition, long contentSize)
       throws ParserException {
     assertInitialized();
+    if (isReadingNamedSeekHead() && id != ID_SEEK_HEAD && id != ID_SEEK) {
+      // The SeekHead named by another SeekHead declares a size that reaches into the elements
+      // after it. Reading them here would output their samples before the file is played.
+      throw ParserException.createForMalformedContainer(
+          "Unexpected element in SeekHead: " + id, /* cause= */ null);
+    }
     switch (id) {
       case ID_SEGMENT:
         if (segmentContentPosition != C.INDEX_UNSET && segmentContentPosition != contentPosition) {
@@ -849,6 +912,9 @@ public class MatroskaExtractor implements Extractor {
         }
         segmentContentPosition = contentPosition;
         segmentContentSize = contentSize;
+        break;
+      case ID_SEEK_HEAD:
+        seekHeadContentPosition = C.INDEX_UNSET;
         break;
       case ID_SEEK:
         seekEntryId = UNSET_ENTRY_ID;
@@ -933,44 +999,16 @@ public class MatroskaExtractor implements Extractor {
           cuesContentPosition = seekEntryPosition;
         } else if (seekEntryId == ID_TRACKS) {
           tracksContentPosition = seekEntryPosition;
+        } else if (seekEntryId == ID_SEEK_HEAD) {
+          seekHeadContentPosition = seekEntryPosition;
         }
+        break;
+      case ID_SEEK_HEAD:
+        seekForSeekHead = true;
         break;
       case ID_CUES:
         if (!sentSeekMap) {
-          boolean hasAnyCues = false;
-          for (int i = 0; i < perTrackCues.size(); i++) {
-            if (!perTrackCues.valueAt(i).isEmpty()) {
-              hasAnyCues = true;
-              break;
-            }
-          }
-          if (!hasAnyCues || durationUs == C.TIME_UNSET) {
-            // Cues are missing, empty, or duration is unknown.
-            extractorOutput.seekMap(new SeekMap.Unseekable(durationUs));
-          } else {
-            for (int i = 0; i < perTrackCues.size(); i++) {
-              Collections.sort(perTrackCues.valueAt(i));
-            }
-            MatroskaSeekMap seekMap =
-                new MatroskaSeekMap(
-                    perTrackCues,
-                    durationUs,
-                    primarySeekTrackNumber,
-                    segmentContentPosition,
-                    segmentContentSize);
-            extractorOutput.seekMap(seekMap);
-          }
-          sentSeekMap = true;
-          inCuesElement = false;
-          for (int i = 0; i < tracks.size(); i++) {
-            Track track = tracks.valueAt(i);
-            if (!track.waitingForDtsAnalysis) {
-              updateTrackFormatWithMetadata(track);
-              track.assertOutputInitialized();
-              track.output.format(checkNotNull(track.format));
-            }
-          }
-          maybeEndTracks();
+          outputSeekMapFromCues();
         }
         break;
       case ID_CUE_TRACK_POSITIONS:
@@ -2202,13 +2240,22 @@ public class MatroskaExtractor implements Extractor {
    *
    * @param seekPosition The holder whose position will be updated.
    * @param currentPosition Current position of the input.
+   * @param inputLength The length of the input, or {@link C#LENGTH_UNSET} if unknown.
    * @return Whether the seek position was updated.
    */
-  private boolean maybeSeekForCues(PositionHolder seekPosition, long currentPosition) {
+  private boolean maybeSeekForCues(
+      PositionHolder seekPosition, long currentPosition, long inputLength) {
     if (seekForCues) {
+      seekForCues = false;
+      if (inputLength != C.LENGTH_UNSET && cuesContentPosition >= inputLength) {
+        // The Cues are at or beyond the end of the input, as in a truncated file, so cannot be
+        // read.
+        outputSeekMapFromCues();
+        return false;
+      }
       seekPositionAfterBuildingCues = currentPosition;
       seekPosition.position = cuesContentPosition;
-      seekForCues = false;
+      expectingCues = true;
       return true;
     }
     // After parsing Cues, seek back to original position if available. We will not do this unless
@@ -2219,6 +2266,59 @@ public class MatroskaExtractor implements Extractor {
       return true;
     }
     return false;
+  }
+
+  /**
+   * Updates the position of the holder to the SeekHead element named by the SeekHead just read, if
+   * the Cues are still unknown, fewer than {@link #MAX_FOLLOWED_SEEK_HEADS} have been followed, and
+   * the named position is new and lies within the Segment and the input. Once no further SeekHead
+   * is to be read, sets the holder's position back to where the input was before the first of them
+   * was read.
+   *
+   * @param seekPosition The holder whose position will be updated.
+   * @param currentPosition Current position of the input.
+   * @param inputLength The length of the input, or {@link C#LENGTH_UNSET} if unknown.
+   * @return Whether the seek position was updated.
+   */
+  private boolean maybeSeekForSeekHead(
+      PositionHolder seekPosition, long currentPosition, long inputLength) {
+    if (!seekForSeekHead) {
+      return false;
+    }
+    seekForSeekHead = false;
+    // A position beyond the Segment or a known input length cannot be read, and must not make a
+    // file that plays without it fail. Whether the position holds a SeekHead is checked once the
+    // input is there.
+    if (seekForCuesEnabled
+        && !sentSeekMap
+        && cuesContentPosition == C.INDEX_UNSET
+        && seekHeadContentPosition >= 0
+        && seekHeadContentPosition < segmentContentPosition + segmentContentSize
+        && (inputLength == C.LENGTH_UNSET || seekHeadContentPosition < inputLength)
+        && followedSeekHeadPositions.size() < MAX_FOLLOWED_SEEK_HEADS
+        && followedSeekHeadPositions.add(seekHeadContentPosition)) {
+      if (!isReadingNamedSeekHead()) {
+        seekPositionAfterReadingSeekHeads = currentPosition;
+      }
+      seekPosition.position = seekHeadContentPosition;
+      expectingSeekHead = true;
+      return true;
+    }
+    if (isReadingNamedSeekHead()) {
+      seekBackAfterReadingSeekHeads(seekPosition);
+      return true;
+    }
+    return false;
+  }
+
+  /** Returns whether a SeekHead named by another SeekHead is being sought or read. */
+  private boolean isReadingNamedSeekHead() {
+    return seekPositionAfterReadingSeekHeads != C.INDEX_UNSET;
+  }
+
+  private void seekBackAfterReadingSeekHeads(PositionHolder seekPosition) {
+    seekPosition.position = seekPositionAfterReadingSeekHeads;
+    seekPositionAfterReadingSeekHeads = C.INDEX_UNSET;
   }
 
   private boolean maybeSeekForTracks(PositionHolder seekPosition, long currentPosition) {
@@ -2305,6 +2405,62 @@ public class MatroskaExtractor implements Extractor {
   @EnsuresNonNull("extractorOutput")
   private void assertInitialized() {
     checkNotNull(extractorOutput);
+  }
+
+  /**
+   * Outputs the seek map built from the Cues read so far, which is unseekable if there are none or
+   * the duration is unknown, and the track formats that were held back until the seek map is known.
+   */
+  private void outputSeekMapFromCues() {
+    boolean hasAnyCues = false;
+    for (int i = 0; i < perTrackCues.size(); i++) {
+      if (!perTrackCues.valueAt(i).isEmpty()) {
+        hasAnyCues = true;
+        break;
+      }
+    }
+    if (!hasAnyCues || durationUs == C.TIME_UNSET) {
+      // Cues are missing, empty, or duration is unknown.
+      checkNotNull(extractorOutput).seekMap(new SeekMap.Unseekable(durationUs));
+    } else {
+      for (int i = 0; i < perTrackCues.size(); i++) {
+        Collections.sort(perTrackCues.valueAt(i));
+      }
+      MatroskaSeekMap seekMap =
+          new MatroskaSeekMap(
+              perTrackCues,
+              durationUs,
+              primarySeekTrackNumber,
+              segmentContentPosition,
+              segmentContentSize);
+      checkNotNull(extractorOutput).seekMap(seekMap);
+    }
+    sentSeekMap = true;
+    inCuesElement = false;
+    for (int i = 0; i < tracks.size(); i++) {
+      Track track = tracks.valueAt(i);
+      if (!track.waitingForDtsAnalysis) {
+        updateTrackFormatWithMetadata(track);
+        track.assertOutputInitialized();
+        track.output.format(checkNotNull(track.format));
+      }
+    }
+    maybeEndTracks();
+  }
+
+  /** Returns whether the input is at an element with the given four-byte ID, without reading it. */
+  private boolean peekIsElementWithId(ExtractorInput input, int id) throws IOException {
+    seekEntryIdBytes.setPosition(0);
+    boolean isElementWithId =
+        ExtractorUtil.peekFullyQuietly(
+                input,
+                seekEntryIdBytes.getData(),
+                /* offset= */ 0,
+                /* length= */ 4,
+                /* allowEndOfInput= */ true)
+            && seekEntryIdBytes.readInt() == id;
+    input.resetPeekPosition();
+    return isElementWithId;
   }
 
   private void maybePrepareSeekMap() {
