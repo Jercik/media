@@ -50,6 +50,7 @@ import androidx.media3.common.ParserException;
 import androidx.media3.common.util.CodecSpecificDataUtil;
 import androidx.media3.common.util.Log;
 import androidx.media3.common.util.MediaFormatUtil;
+import androidx.media3.common.util.UriUtil;
 import androidx.media3.common.util.Util;
 import androidx.media3.datasource.DataSource;
 import androidx.media3.datasource.DataSourceUtil;
@@ -77,6 +78,7 @@ import androidx.media3.extractor.SeekPoint;
 import androidx.media3.extractor.TrackAwareSeekMap;
 import androidx.media3.extractor.TrackOutput;
 import androidx.media3.extractor.mp4.PsshAtomUtil;
+import java.io.File;
 import java.io.FileDescriptor;
 import java.io.FileNotFoundException;
 import java.io.IOException;
@@ -119,6 +121,7 @@ import org.jspecify.annotations.Nullable;
   private boolean hasBeenPrepared;
   private long offsetInCurrentFile;
   private @Nullable DataSource currentDataSource;
+  private @Nullable MediaDataSource currentMediaDataSource;
   private @Nullable FileDescriptor duplicatedFileDescriptor;
   private @Nullable SeekPoint pendingSeek;
   private boolean hasReachedEndOfInput;
@@ -172,8 +175,7 @@ import org.jspecify.annotations.Nullable;
    * @throws IllegalStateException If this method is called twice on the same instance.
    */
   /* package */ void setDataSource(Uri uri, long offset) throws IOException {
-    prepareDataSource(
-        dataSourceFactory.createDataSource(), buildDataSpec(uri, /* position= */ offset));
+    setDataSource(uri, offset, /* headers= */ null);
   }
 
   /**
@@ -265,7 +267,7 @@ import org.jspecify.annotations.Nullable;
   /* package */ void setDataSource(Context context, Uri uri, @Nullable Map<String, String> headers)
       throws IOException {
     if (Util.isLocalFileUri(uri)) {
-      setDataSource(checkNotNull(uri.getPath()));
+      setDataSource(uri, /* offset= */ 0);
       return;
     }
 
@@ -277,11 +279,12 @@ import org.jspecify.annotations.Nullable;
         return;
       }
     } catch (SecurityException | FileNotFoundException e) {
-      // Fall back to using the URI as a string if the file is not found or the mode is invalid
+      // Fall back to opening the URI via the DataSource if the file is not found or the mode is
+      // invalid.
     }
 
-    // Assume the URI is an HTTP URL and use it with optional headers
-    setDataSource(uri.toString(), headers);
+    // Assume the URI is an HTTP URL and use it with optional headers.
+    setDataSource(uri, /* offset= */ 0, headers);
   }
 
   /**
@@ -311,13 +314,16 @@ import org.jspecify.annotations.Nullable;
    */
   /* package */ void setDataSource(String path, @Nullable Map<String, String> headers)
       throws IOException {
-    httpRequestHeaders = headers;
-    prepareDataSource(
-        dataSourceFactory.createDataSource(), buildDataSpec(Uri.parse(path), /* position= */ 0));
+    Uri uri =
+        path.isEmpty() || UriUtil.isAbsolute(path) ? Uri.parse(path) : Uri.fromFile(new File(path));
+    setDataSource(uri, /* offset= */ 0, headers);
   }
 
   /**
    * Sets the data source using the media stream obtained from the given {@link MediaDataSource}.
+   *
+   * <p>Note: This extractor is responsible for closing the {@link MediaDataSource} when {@link
+   * #release()} is called, or if setting the data source fails.
    *
    * @param mediaDataSource The {@link MediaDataSource} to extract media from.
    * @throws IOException If an error occurs while extracting the media.
@@ -326,11 +332,21 @@ import org.jspecify.annotations.Nullable;
    * @throws IllegalStateException If this method is called twice on the same instance.
    */
   /* package */ void setDataSource(MediaDataSource mediaDataSource) throws IOException {
+    checkState(!hasBeenPrepared);
+    currentMediaDataSource = mediaDataSource;
     // MediaDataSourceAdapter is created privately here, so TransferListeners cannot be registered.
     // Therefore, the isNetwork parameter is hardcoded to false as it has no effect.
     MediaDataSourceAdapter mediaDataSourceAdapter =
         new MediaDataSourceAdapter(mediaDataSource, /* isNetwork= */ false);
     prepareDataSource(mediaDataSourceAdapter, buildDataSpec(Uri.EMPTY, /* position= */ 0));
+  }
+
+  private void setDataSource(Uri uri, long offset, @Nullable Map<String, String> headers)
+      throws IOException {
+    checkState(!hasBeenPrepared);
+    httpRequestHeaders = headers;
+    prepareDataSource(
+        dataSourceFactory.createDataSource(), buildDataSpec(uri, /* position= */ offset));
   }
 
   private void prepareDataSource(DataSource dataSource, DataSpec dataSpec) throws IOException {
@@ -406,6 +422,8 @@ import org.jspecify.annotations.Nullable;
     httpRequestHeaders = null;
     DataSourceUtil.closeQuietly(currentDataSource);
     currentDataSource = null;
+    Util.closeQuietly(currentMediaDataSource);
+    currentMediaDataSource = null;
     if (duplicatedFileDescriptor != null) {
       try {
         Os.close(duplicatedFileDescriptor);
@@ -470,6 +488,10 @@ import org.jspecify.annotations.Nullable;
    * mode}.
    */
   /* package */ void seekTo(long timeUs, @MediaExtractorCompat.SeekMode int mode) {
+    checkArgument(
+        mode == SEEK_TO_PREVIOUS_SYNC || mode == SEEK_TO_NEXT_SYNC || mode == SEEK_TO_CLOSEST_SYNC,
+        "Invalid seek mode: %s",
+        mode);
     if (seekMap == null || selectedTrackIndices.isEmpty()) {
       return;
     }
