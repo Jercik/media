@@ -62,8 +62,11 @@ import kotlinx.coroutines.launch
  * the `MediaSource` chain, even when no clipping is requested. If using
  * `DefaultMediaSourceFactory`, this can be done using
  * `DefaultMediaSourceFactory.setEnableClippingInMediaPeriod` and
- * `DefaultMediaSourceFactory.setAlwaysWrapInClippingMediaSource`. The provided [player] must be a
- * direct in-process instance such as `ExoPlayer`; `MediaController` is not supported.
+ * `DefaultMediaSourceFactory.setAlwaysWrapInClippingMediaSource`.
+ *
+ * A `MediaController` is supported if its `MediaSession` is in the same process and the session's
+ * player meets the same requirement. Cross-process `MediaController` instances are not currently
+ * supported, because they receive neither [MediaItem.localConfiguration] nor `Format.metadata`.
  *
  * This state holder also owns [Player.playWhenReady] and [Player.repeatMode] while bound:
  * [Player.playWhenReady] is driven by the motion/still-photo state (callers should pause via
@@ -183,28 +186,16 @@ internal constructor(
   }
 
   private var _player by mutableStateOf<Player?>(null)
-  private var deferredRewindJob: Job? = null
-  private var isClippingRewindDeferred = false
   private var deferredPlayJob: Job? = null
-  private var isPlayPendingFirstFrame = false
-  /**
-   * Whether [player] has yet to return to the start position. Set when it is bound, when the still
-   * photo is shown or resume is turned off while it is shown, and before it is prepared from
-   * [Player.STATE_IDLE] (it may have stopped mid-motion). Cleared when
-   * [MotionPhotoConfig.resumeVideoFromPreviousPosition] is enabled (unless a deferred rewind is
-   * still owed for a clipping update), once [rewind] seeks, and when a new media item or player
-   * resets the position anyway.
-   */
-  private var isRewindPending = false
+  private var positionState: PositionState = PositionState.InProgress
 
   /** The [Player] driving media playback. */
   internal var player: Player?
     get() = _player
     set(value) {
       if (_player != value) {
-        cancelDeferredRewind()
+        transitionPositionState(PositionState.InProgress)
         cancelDeferredPlay()
-        isRewindPending = false
         _player = value
         isMotionUnavailable = false
         isPlaybackRangeEmpty = false
@@ -214,8 +205,6 @@ internal constructor(
         photoPresentationTimestampUs = C.TIME_UNSET
         hasKnownTracks = false
         hasWarnedAboutPhotoFrameFallback = false
-        appliedPhotoFrameStartPositionMs = C.TIME_UNSET
-        isNewItemAwaitingInitialStart = false
         appliedRange = null
       }
     }
@@ -230,8 +219,6 @@ internal constructor(
   private var photoPresentationTimestampUs: Long = C.TIME_UNSET
   private var hasKnownTracks = false
   private var hasWarnedAboutPhotoFrameFallback = false
-  private var appliedPhotoFrameStartPositionMs: Long = C.TIME_UNSET
-  private var isNewItemAwaitingInitialStart = false
   private var appliedRange: ResolvedPlaybackRange? = null
 
   private val isPhotoTarget: Boolean
@@ -258,11 +245,13 @@ internal constructor(
     motionTarget = MotionTarget.MOTION
     player?.let { currentPlayer ->
       if (
-        !_config.resumeVideoFromPreviousPosition && currentPlayer.playbackState == Player.STATE_IDLE
+        !_config.resumeVideoFromPreviousPosition &&
+          currentPlayer.playbackState == Player.STATE_IDLE &&
+          !isAtExpectedStart(currentPlayer)
       ) {
-        isRewindPending = true
+        transitionToNeedsRewind()
       }
-      syncMotion(currentPlayer, allowPrepareOnError = true)
+      reconcile(currentPlayer, preparePolicy = PreparePolicy.ALWAYS)
     }
   }
 
@@ -277,7 +266,7 @@ internal constructor(
     motionTarget = MotionTarget.PHOTO_FORCED
     if (!wasPhotoTarget) {
       if (hasRenderedFirstFrame && player?.playWhenReady == true) {
-        isNewItemAwaitingInitialStart = false
+        transitionToInProgressIfAtStart()
       }
       player?.let { transitionToStillPhoto(it) }
     }
@@ -303,7 +292,7 @@ internal constructor(
     }
     motionTarget = MotionTarget.MOTION_ENDED
     if (player?.playWhenReady == true) {
-      isNewItemAwaitingInitialStart = false
+      transitionToInProgressIfAtStart()
     }
     player?.let { transitionToStillPhoto(it) }
   }
@@ -324,54 +313,40 @@ internal constructor(
       }
       val previousConfig = _config
       _config = value
-      if (_config.resumeVideoFromPreviousPosition && deferredRewindJob == null) {
-        isRewindPending = false
+      if (_config.resumeVideoFromPreviousPosition) {
+        val state = positionState
+        if (state is PositionState.NeedsRewind && !state.isClippingRewindRequired) {
+          transitionPositionState(PositionState.InProgress)
+        }
       } else if (
-        !_config.resumeVideoFromPreviousPosition &&
-          previousConfig.resumeVideoFromPreviousPosition &&
-          isMotionHidden
+        previousConfig.resumeVideoFromPreviousPosition &&
+          isMotionHidden &&
+          positionState !is PositionState.RewindDeferred
       ) {
-        isRewindPending = true
+        transitionToNeedsRewind()
       }
       // Play-once finishes on the still photo, so changing non-looping options (e.g., boundaries
       // or transition duration) should not auto-play motion until playMotion() or looping is set.
       val restartedEndedMotion =
         !previousConfig.isLooping && _config.isLooping && motionTarget == MotionTarget.MOTION_ENDED
-      val currentPlayer = player
-      if (currentPlayer == null) {
-        if (restartedEndedMotion) {
-          motionTarget = MotionTarget.MOTION
-        }
-        return
-      }
-      if (
-        previousConfig.rangeStart != _config.rangeStart ||
-          previousConfig.rangeEnd != _config.rangeEnd
-      ) {
-        syncMediaItem(currentPlayer)
-      }
-      if (_config.resumeVideoFromPreviousPosition && !isClippingRewindDeferred) {
-        cancelDeferredRewind()
-        isRewindPending = false
-      }
       if (restartedEndedMotion) {
-        if (!isRewindPending && currentPlayer.playbackState != Player.STATE_ENDED) {
-          reconcileStartPosition(currentPlayer)
-        }
         motionTarget = MotionTarget.MOTION
-        syncMotion(currentPlayer, allowPrepareOnError = false)
-      } else if (
-        currentPlayer.playbackState == Player.STATE_ENDED && !_config.isLooping && !isPhotoTarget
+      }
+      val currentPlayer = player ?: return
+      if (
+        !restartedEndedMotion &&
+          currentPlayer.playbackState == Player.STATE_ENDED &&
+          !_config.isLooping &&
+          !isPhotoTarget
       ) {
         markMotionEnded()
-      } else {
-        if (isRewindPending && isMotionHidden && deferredRewindJob == null) {
-          rewind(currentPlayer)
-        } else if (previousConfig.loopMode != _config.loopMode) {
-          reconcileStartPosition(currentPlayer)
-        }
-        syncPlaybackState(currentPlayer)
+        return
       }
+      reconcile(
+        currentPlayer,
+        preparePolicy =
+          if (restartedEndedMotion) PreparePolicy.REQUIRE_NO_ERROR else PreparePolicy.NONE,
+      )
     }
 
   /** The current resolved [VisualState] for presenting the Motion Photo. */
@@ -390,35 +365,21 @@ internal constructor(
 
   internal fun bindAndInitialize() {
     val currentPlayer = player ?: return
-    isRewindPending = !_config.resumeVideoFromPreviousPosition
     updateMotionPhotoMetadata(currentPlayer)
     updateVideoDuration(currentPlayer)
-    val wasUnpreparedAtStart =
+    val isUnpreparedAtStart =
       currentPlayer.playbackState == Player.STATE_IDLE &&
         currentPlayer.isCommandAvailable(Player.COMMAND_GET_CURRENT_MEDIA_ITEM) &&
         currentPlayer.currentPosition == 0L
-    val didUpdateMediaItem = syncMediaItem(currentPlayer)
-    if (wasUnpreparedAtStart) {
-      isNewItemAwaitingInitialStart = true
-    }
-    // If no new item or clipping update was applied, an existing error is not stale.
-    prepare(currentPlayer, allowPrepareOnError = didUpdateMediaItem)
+    transitionPositionState(
+      when {
+        isUnpreparedAtStart -> PositionState.AtStart(0L)
+        !_config.resumeVideoFromPreviousPosition -> PositionState.NeedsRewind()
+        else -> PositionState.InProgress
+      }
+    )
     updateMotionAvailability(currentPlayer)
-    // Re-check in case setMediaItem or prepare synchronously updated state, tracks, or timeline
-    // before observe() registered its listener.
-    val didMetadataChange = updateMotionPhotoMetadata(currentPlayer)
-    val didDurationChange = updateVideoDuration(currentPlayer)
-    if (didMetadataChange || didDurationChange) {
-      syncMediaItem(currentPlayer)
-    }
-    if (_config.resumeVideoFromPreviousPosition) {
-      reconcileStartPosition(currentPlayer)
-    }
-    if (isPhotoTarget) {
-      syncStillPhoto(currentPlayer)
-    } else {
-      syncMotion(currentPlayer, allowPrepareOnError = false)
-    }
+    reconcile(currentPlayer, preparePolicy = PreparePolicy.REQUIRE_NO_ERROR_OR_ITEM_UPDATE)
   }
 
   internal suspend fun observe(): Nothing {
@@ -428,7 +389,9 @@ internal constructor(
     } finally {
       // The effect running observe() shares this state's lifetime. A rewind that is still pending
       // when it ends must not reach a player that a newer state may have re-bound in the meantime.
-      cancelDeferredRewind()
+      if (positionState is PositionState.RewindDeferred) {
+        transitionToNeedsRewind()
+      }
       cancelDeferredPlay()
     }
   }
@@ -447,75 +410,39 @@ internal constructor(
           Player.EVENT_TRACKS_CHANGED,
           Player.EVENT_PLAYER_ERROR,
           Player.EVENT_AVAILABLE_COMMANDS_CHANGED,
-        ) && updateMotionAvailability(this)
+        )
       ) {
-        // Motion that becomes unavailable has no frame to fade in, and motion that becomes
-        // available again starts underneath the still photo once its first frame has rendered.
-        syncPlayWhenReady(this)
+        updateMotionAvailability(this)
       }
-      val didMetadataChange =
+      if (
         events.containsAny(
           Player.EVENT_TRACKS_CHANGED,
           Player.EVENT_AVAILABLE_COMMANDS_CHANGED,
           Player.EVENT_PLAYBACK_STATE_CHANGED,
-        ) &&
-          updateMotionPhotoMetadata(this, isTracksChanged = Player.EVENT_TRACKS_CHANGED in events)
-      val didDurationChange =
-        events.containsAny(
-          Player.EVENT_TIMELINE_CHANGED,
-          Player.EVENT_AVAILABLE_COMMANDS_CHANGED,
-        ) && updateVideoDuration(this)
+        )
+      ) {
+        updateMotionPhotoMetadata(this, isTracksChanged = Player.EVENT_TRACKS_CHANGED in events)
+      }
+      if (
+        events.containsAny(Player.EVENT_TIMELINE_CHANGED, Player.EVENT_AVAILABLE_COMMANDS_CHANGED)
+      ) {
+        updateVideoDuration(this)
+      }
       val isTracksCleared =
         events.contains(Player.EVENT_TRACKS_CHANGED) &&
           (!isCommandAvailable(Player.COMMAND_GET_TRACKS) || currentTracks.isEmpty)
       val isStoppedToIdle =
         events.contains(Player.EVENT_PLAYBACK_STATE_CHANGED) && playbackState == Player.STATE_IDLE
-      val shouldResetRenderedFrame = isTracksCleared || isStoppedToIdle
-      if (shouldResetRenderedFrame) {
+      if (isTracksCleared || isStoppedToIdle) {
         hasRenderedFirstFrame = false
-        if (isStoppedToIdle && !_config.resumeVideoFromPreviousPosition) {
-          isRewindPending = true
+        if (
+          isStoppedToIdle && !_config.resumeVideoFromPreviousPosition && !isAtExpectedStart(this)
+        ) {
+          transitionToNeedsRewind()
         }
-      }
-      val didSyncMediaItem =
-        didMetadataChange ||
-          didDurationChange ||
-          events.contains(Player.EVENT_AVAILABLE_COMMANDS_CHANGED)
-      if (didSyncMediaItem) {
-        syncMediaItem(this)
-      }
-      if (
-        isRewindPending &&
-          deferredRewindJob == null &&
-          !isPlaybackRangeEmpty &&
-          playbackState != Player.STATE_IDLE &&
-          playbackState != Player.STATE_ENDED
-      ) {
-        rewind(this)
-      } else if (
-        !didSyncMediaItem &&
-          events.contains(Player.EVENT_PLAYBACK_STATE_CHANGED) &&
-          playbackState != Player.STATE_IDLE &&
-          playbackState != Player.STATE_ENDED
-      ) {
-        reconcileStartPosition(this)
-      }
-      if (events.contains(Player.EVENT_AVAILABLE_COMMANDS_CHANGED)) {
-        syncPlaybackState(this)
-      }
-      if (shouldResetRenderedFrame) {
-        // An item being prepared again or stopped resets to its unrendered state, so motion waits
-        // for a new first frame underneath the still photo.
-        syncPlayWhenReady(this)
       }
       if (events.contains(Player.EVENT_RENDERED_FIRST_FRAME) && !isStoppedToIdle) {
         hasRenderedFirstFrame = true
-        if (!isPhotoTarget && !isPlaybackRangeEmpty && !isAwaitingStartSeekReady) {
-          isNewItemAwaitingInitialStart = false
-        }
-        if (isPlayPendingFirstFrame) {
-          syncPlayWhenReady(this)
-        }
       }
       if (
         isAwaitingStartSeekReady &&
@@ -523,52 +450,143 @@ internal constructor(
           playbackState != Player.STATE_BUFFERING
       ) {
         isAwaitingStartSeekReady = false
-        if (!isMotionHidden) {
-          isNewItemAwaitingInitialStart = false
-        }
-        syncPlayWhenReady(this)
-      }
-      if (
-        events.contains(Player.EVENT_PLAYBACK_STATE_CHANGED) &&
-          playbackState == Player.STATE_READY &&
-          isPlayPendingFirstFrame
-      ) {
-        // Ready without having rendered a frame, so the frame only comes once the player plays.
-        syncPlayWhenReady(this)
       }
       if (
         events.contains(Player.EVENT_PLAYBACK_STATE_CHANGED) && playbackState == Player.STATE_ENDED
       ) {
-        isNewItemAwaitingInitialStart = false
+        transitionToInProgressIfAtStart()
         if (!_config.isLooping) {
-          markMotionEnded()
+          if (!isPhotoTarget) {
+            markMotionEnded()
+            return@listenTo
+          }
         } else if (!isPhotoTarget) {
           // Repeat mode is unsupported or was not applied by the player, so emulate
           // REPEAT_MODE_ONE manually.
           if (isCommandAvailable(Player.COMMAND_SEEK_TO_DEFAULT_POSITION)) {
-            appliedPhotoFrameStartPositionMs = C.TIME_UNSET
             seekToDefaultPosition()
+            transitionPositionState(PositionState.InProgress)
+            syncPlayWhenReady(this)
+            return@listenTo
           } else {
             markMotionEnded()
+            return@listenTo
           }
         }
       }
+      reconcile(this)
     }
   }
 
-  @CanIgnoreReturnValue
-  private fun updateMotionAvailability(currentPlayer: Player): Boolean {
+  /**
+   * Reconciles [currentPlayer] with the current state in a fixed, idempotent order:
+   * 1. `repeatMode`
+   * 2. `mediaItem` and `clippingConfiguration`
+   * 3. `prepare()` (when permitted by [preparePolicy])
+   * 4. playback position (from [positionState])
+   * 5. `playWhenReady`
+   */
+  private fun reconcile(currentPlayer: Player, preparePolicy: PreparePolicy = PreparePolicy.NONE) {
+    val wasPlaybackRangeEmpty = isPlaybackRangeEmpty
+    var resolvedRange = resolveAndUpdatePlaybackRange(currentPlayer)
+
+    // (1) repeatMode
+    val repeatMode = if (_config.isLooping) Player.REPEAT_MODE_ONE else Player.REPEAT_MODE_OFF
+    if (
+      currentPlayer.isCommandAvailable(Player.COMMAND_SET_REPEAT_MODE) &&
+        currentPlayer.repeatMode != repeatMode
+    ) {
+      currentPlayer.repeatMode = repeatMode
+    }
+
+    // (2) mediaItem / clippingConfiguration
+    val didUpdateMediaItem = syncMediaItem(currentPlayer, resolvedRange)
+
+    // (3) prepare
+    val effectivePreparePolicy =
+      if (wasPlaybackRangeEmpty && !resolvedRange.isEmpty && preparePolicy == PreparePolicy.NONE) {
+        PreparePolicy.REQUIRE_NO_ERROR
+      } else {
+        preparePolicy
+      }
+    if (effectivePreparePolicy != PreparePolicy.NONE) {
+      val allowPrepareOnError =
+        when (effectivePreparePolicy) {
+          PreparePolicy.ALWAYS -> true
+          PreparePolicy.REQUIRE_NO_ERROR_OR_ITEM_UPDATE -> didUpdateMediaItem
+          PreparePolicy.REQUIRE_NO_ERROR,
+          PreparePolicy.NONE -> false
+        }
+      prepare(currentPlayer, allowPrepareOnError = allowPrepareOnError)
+    }
+
+    // Refresh in case setMediaItem() or prepare() synchronously updated tracks or timeline before
+    // position reconciliation runs.
+    if (didUpdateMediaItem || effectivePreparePolicy != PreparePolicy.NONE) {
+      val didMetadataChange = updateMotionPhotoMetadata(currentPlayer)
+      val didDurationChange = updateVideoDuration(currentPlayer)
+      if (didMetadataChange || didDurationChange) {
+        resolvedRange = resolveAndUpdatePlaybackRange(currentPlayer)
+        syncMediaItem(currentPlayer, resolvedRange)
+      }
+    }
+
+    // (4) position
+    reconcilePosition(currentPlayer, resolvedRange, effectivePreparePolicy)
+
+    // (5) playWhenReady
+    syncPlayWhenReady(currentPlayer)
+  }
+
+  private fun resolveAndUpdatePlaybackRange(currentPlayer: Player): ResolvedPlaybackRange {
+    val areTracksKnownOrUnavailable =
+      hasKnownTracks || !currentPlayer.isCommandAvailable(Player.COMMAND_GET_TRACKS)
+    val resolvedRange =
+      resolvePlaybackRange(
+        config = _config,
+        videoDurationUs = videoDurationUs,
+        photoPresentationTimestampUs = photoPresentationTimestampUs,
+        areTracksKnownOrUnavailable = areTracksKnownOrUnavailable,
+      )
+    if (resolvedRange.didFallbackToEndOfVideo && !hasWarnedAboutPhotoFrameFallback) {
+      hasWarnedAboutPhotoFrameFallback = true
+      Log.w(
+        TAG,
+        "Boundary.PHOTO_FRAME requested but no usable MotionPhotoMetadata is available; treating" +
+          " the still photo as the last frame of the video.",
+      )
+    }
+    val wasPlaybackRangeEmpty = isPlaybackRangeEmpty
+    if (resolvedRange.isEmpty) {
+      if (!isMotionHidden && !_config.resumeVideoFromPreviousPosition) {
+        transitionToNeedsRewind()
+      }
+      isPlaybackRangeEmpty = true
+    } else {
+      isPlaybackRangeEmpty = false
+      if (
+        wasPlaybackRangeEmpty &&
+          !isPhotoTarget &&
+          currentPlayer.playbackState == Player.STATE_IDLE &&
+          !_config.resumeVideoFromPreviousPosition &&
+          positionState is PositionState.InProgress
+      ) {
+        transitionToNeedsRewind()
+      }
+    }
+    return resolvedRange
+  }
+
+  private fun updateMotionAvailability(currentPlayer: Player) {
     val hasNoVideoTrack =
       currentPlayer.isCommandAvailable(Player.COMMAND_GET_TRACKS) &&
         !currentPlayer.currentTracks.isEmpty &&
         !currentPlayer.currentTracks.isTypeSelected(C.TRACK_TYPE_VIDEO)
-    val wasMotionUnavailable = isMotionUnavailable
     isMotionUnavailable = currentPlayer.playerError != null || hasNoVideoTrack
     if (isMotionUnavailable) {
       hasRenderedFirstFrame = false
       isAwaitingStartSeekReady = false
     }
-    return isMotionUnavailable != wasMotionUnavailable
   }
 
   @CanIgnoreReturnValue
@@ -617,61 +635,6 @@ internal constructor(
     return C.TIME_UNSET
   }
 
-  /**
-   * Synchronizes idempotent playback flags (`repeatMode` and `playWhenReady`) to [currentPlayer]
-   * without triggering one-shot transition side effects such as preparing or seeking.
-   */
-  private fun syncPlaybackState(currentPlayer: Player) {
-    val repeatMode = if (_config.isLooping) Player.REPEAT_MODE_ONE else Player.REPEAT_MODE_OFF
-    if (
-      currentPlayer.isCommandAvailable(Player.COMMAND_SET_REPEAT_MODE) &&
-        currentPlayer.repeatMode != repeatMode
-    ) {
-      currentPlayer.repeatMode = repeatMode
-    }
-    syncPlayWhenReady(currentPlayer)
-  }
-
-  /**
-   * Reconciles [currentPlayer]'s start position when photo-frame metadata, duration, seek
-   * capabilities, playback boundaries, or [MotionPhotoConfig.loopMode] change while the still photo
-   * is shown (or [allowAfterFirstFrame] is `true` when exiting an empty playback range, which also
-   * showed the still photo) or before the first frame of motion has rendered.
-   *
-   * Only seeks when a photo-frame start position becomes actionable and has not yet been applied,
-   * or falls back to the start of the range when reverting a previously applied photo-frame start,
-   * avoiding unnecessary seeks during preparation when motion starts at the range start anyway.
-   */
-  @CanIgnoreReturnValue
-  private fun reconcileStartPosition(
-    currentPlayer: Player,
-    allowAfterFirstFrame: Boolean = false,
-  ): Boolean {
-    if (
-      isPlaybackRangeEmpty ||
-        deferredRewindJob?.isActive == true ||
-        (!hasKnownTracks && currentPlayer.isCommandAvailable(Player.COMMAND_GET_TRACKS)) ||
-        (currentPlayer.playbackState == Player.STATE_IDLE &&
-          appliedPhotoFrameStartPositionMs == C.TIME_UNSET) ||
-        (!isPhotoTarget &&
-          hasRenderedFirstFrame &&
-          !allowAfterFirstFrame &&
-          !isAwaitingStartSeekReady) ||
-        (_config.resumeVideoFromPreviousPosition && !isNewItemAwaitingInitialStart)
-    ) {
-      return false
-    }
-    if (resolvedPhotoFrameStartPositionMs(currentPlayer) == appliedPhotoFrameStartPositionMs) {
-      return false
-    }
-    val didSeek = seekToStartPosition(currentPlayer, fallbackToDefaultPosition = false)
-    if (didSeek) {
-      cancelDeferredRewind()
-      isRewindPending = false
-    }
-    return didSeek
-  }
-
   private fun prepare(currentPlayer: Player, allowPrepareOnError: Boolean) {
     if (
       currentPlayer.playbackState == Player.STATE_IDLE &&
@@ -685,55 +648,154 @@ internal constructor(
     }
   }
 
-  private fun rewind(currentPlayer: Player) {
-    cancelDeferredRewind()
-    if (seekToStartPosition(currentPlayer)) {
-      isRewindPending = false
+  /**
+   * Transitions [positionState] to [newState], cancelling any in-flight deferred rewind coroutine
+   * when leaving [PositionState.RewindDeferred].
+   */
+  private fun transitionPositionState(newState: PositionState) {
+    val previousState = positionState
+    if (previousState is PositionState.RewindDeferred) {
+      previousState.job.cancel()
+    }
+    positionState = newState
+  }
+
+  private fun currentHadAppliedPhotoFrame(): Boolean =
+    when (val state = positionState) {
+      is PositionState.AtStart -> state.appliedOffsetMs > 0L
+      is PositionState.NeedsRewind -> state.hadAppliedPhotoFrame
+      is PositionState.RewindDeferred -> state.hadAppliedPhotoFrame
+      is PositionState.InProgress -> false
+    }
+
+  private fun currentIsClippingRewindRequired(): Boolean =
+    when (val state = positionState) {
+      is PositionState.NeedsRewind -> state.isClippingRewindRequired
+      is PositionState.RewindDeferred -> state.isClippingRewindRequired
+      is PositionState.AtStart,
+      is PositionState.InProgress -> false
+    }
+
+  private fun transitionToNeedsRewind(isClippingRewindRequired: Boolean = false) {
+    transitionPositionState(
+      PositionState.NeedsRewind(
+        hadAppliedPhotoFrame = currentHadAppliedPhotoFrame(),
+        isClippingRewindRequired = isClippingRewindRequired || currentIsClippingRewindRequired(),
+      )
+    )
+  }
+
+  private fun isAtExpectedStart(currentPlayer: Player): Boolean =
+    (positionState as? PositionState.AtStart)?.let { state ->
+      currentPlayer.isCommandAvailable(Player.COMMAND_GET_CURRENT_MEDIA_ITEM) &&
+        currentPlayer.currentPosition == state.appliedOffsetMs
+    } == true
+
+  private fun transitionToInProgressIfAtStart() {
+    if (positionState is PositionState.AtStart) {
+      transitionPositionState(PositionState.InProgress)
     }
   }
 
   /**
    * Owes a rewind for the still photo that was just requested, deferred until the crossfade to it
-   * has completed if there is one, and syncs [currentPlayer] to it.
+   * has completed if there is one, and reconciles [currentPlayer] to it.
    */
   private fun transitionToStillPhoto(currentPlayer: Player) {
-    cancelDeferredRewind()
     if (!_config.resumeVideoFromPreviousPosition) {
-      isRewindPending = true
       if (shouldDeferRewind()) {
-        deferredRewindJob = launchAfterTransition { rewind(currentPlayer) }
+        val hadAppliedPhotoFrame = currentHadAppliedPhotoFrame()
+        val isClippingRewindRequired = currentIsClippingRewindRequired()
+        val job = launchAfterTransition {
+          val state = positionState
+          if (state is PositionState.RewindDeferred) {
+            positionState =
+              PositionState.NeedsRewind(
+                hadAppliedPhotoFrame = state.hadAppliedPhotoFrame,
+                isClippingRewindRequired = state.isClippingRewindRequired,
+              )
+            reconcile(currentPlayer)
+          }
+        }
+        transitionPositionState(
+          PositionState.RewindDeferred(job, hadAppliedPhotoFrame, isClippingRewindRequired)
+        )
+      } else {
+        transitionToNeedsRewind()
       }
     }
-    syncStillPhoto(currentPlayer)
+    reconcile(currentPlayer, preparePolicy = PreparePolicy.REQUIRE_NO_ERROR)
   }
 
-  /**
-   * Syncs [currentPlayer] while the still photo is the target. Unlike [syncPlaybackState], this
-   * prepares the player and performs a rewind that is still pending (or that ended playback needs),
-   * but it never starts or restarts a deferred one.
-   */
-  private fun syncStillPhoto(currentPlayer: Player) {
-    prepare(currentPlayer, allowPrepareOnError = false)
+  private fun reconcilePosition(
+    currentPlayer: Player,
+    resolvedRange: ResolvedPlaybackRange,
+    preparePolicy: PreparePolicy,
+  ) {
+    val currentState = positionState
     if (
-      !_config.resumeVideoFromPreviousPosition &&
-        deferredRewindJob == null &&
-        (isRewindPending || currentPlayer.playbackState == Player.STATE_ENDED)
+      _config.resumeVideoFromPreviousPosition &&
+        currentState is PositionState.RewindDeferred &&
+        !currentState.isClippingRewindRequired
     ) {
-      rewind(currentPlayer)
+      transitionPositionState(PositionState.InProgress)
     }
-    syncPlaybackState(currentPlayer)
-  }
-
-  /**
-   * Syncs [currentPlayer] while motion is the target. Unlike [syncPlaybackState], this prepares the
-   * player and performs a rewind if one is still pending or playback has ended.
-   */
-  private fun syncMotion(currentPlayer: Player, allowPrepareOnError: Boolean) {
-    prepare(currentPlayer, allowPrepareOnError)
-    if (isRewindPending || currentPlayer.playbackState == Player.STATE_ENDED) {
-      rewind(currentPlayer)
+    if (resolvedRange.isEmpty) {
+      if (
+        positionState is PositionState.NeedsRewind &&
+          !(currentPlayer.playbackState == Player.STATE_IDLE && preparePolicy == PreparePolicy.NONE)
+      ) {
+        seekToStartPosition(currentPlayer, targetOffsetMs = 0L, fallbackToDefaultPosition = true)
+      }
+      return
     }
-    syncPlaybackState(currentPlayer)
+    val shouldCancelDeferredRewind = !isPhotoTarget && positionState is PositionState.RewindDeferred
+    val shouldRewindEndedPlayer =
+      currentPlayer.playbackState == Player.STATE_ENDED &&
+        (!isPhotoTarget ||
+          (!_config.resumeVideoFromPreviousPosition &&
+            positionState !is PositionState.RewindDeferred))
+    if (shouldCancelDeferredRewind || shouldRewindEndedPlayer) {
+      transitionToNeedsRewind()
+    }
+    val targetOffsetMs = effectiveStartSeekPositionMs(currentPlayer, resolvedRange)
+    when (val state = positionState) {
+      is PositionState.NeedsRewind -> {
+        if (
+          currentPlayer.playbackState == Player.STATE_IDLE && preparePolicy == PreparePolicy.NONE
+        ) {
+          return
+        }
+        seekToStartPosition(
+          currentPlayer,
+          targetOffsetMs = targetOffsetMs,
+          fallbackToDefaultPosition = true,
+        )
+      }
+      is PositionState.AtStart -> {
+        if (
+          (!hasKnownTracks &&
+            _config.photoFrameTimestampMs == C.TIME_UNSET &&
+            currentPlayer.isCommandAvailable(Player.COMMAND_GET_TRACKS)) ||
+            (currentPlayer.playbackState == Player.STATE_IDLE && state.appliedOffsetMs == 0L) ||
+            (!isPhotoTarget &&
+              hasRenderedFirstFrame &&
+              !isAwaitingStartSeekReady &&
+              (currentPlayer.playWhenReady || deferredPlayJob?.isActive == true))
+        ) {
+          return
+        }
+        if (targetOffsetMs != state.appliedOffsetMs) {
+          seekToStartPosition(
+            currentPlayer,
+            targetOffsetMs = targetOffsetMs,
+            fallbackToDefaultPosition = false,
+          )
+        }
+      }
+      is PositionState.RewindDeferred,
+      is PositionState.InProgress -> Unit
+    }
   }
 
   /**
@@ -757,13 +819,12 @@ internal constructor(
     if (isMotionUnavailable) {
       cancelDeferredPlay()
       // There is no frame to fade in, so there is nothing to wait for.
-      isNewItemAwaitingInitialStart = false
+      transitionToInProgressIfAtStart()
       currentPlayer.playWhenReady = true
       return
     }
     if (isAwaitingStartSeekReady) {
-      deferredPlayJob?.cancel()
-      deferredPlayJob = null
+      cancelDeferredPlay()
       currentPlayer.playWhenReady = false
       return
     }
@@ -777,7 +838,6 @@ internal constructor(
         // Resumed from observePlayerEvents once it has rendered, or once the player becomes ready
         // without having rendered it.
         currentPlayer.playWhenReady = false
-        isPlayPendingFirstFrame = true
       } else {
         // A player that is ready or ended without this state having observed a rendered frame (for
         // example a player handed over across a configuration change, whose surface may have been
@@ -787,20 +847,23 @@ internal constructor(
       }
       return
     }
-    isPlayPendingFirstFrame = false
-    if (currentPlayer.playWhenReady || deferredPlayJob?.isActive == true) {
+    if (currentPlayer.playWhenReady) {
+      transitionToInProgressIfAtStart()
+      return
+    }
+    if (deferredPlayJob?.isActive == true) {
       return
     }
     if (_config.transitionDurationMs > 0L) {
       deferredPlayJob = launchAfterTransition {
         if (currentPlayer.isCommandAvailable(Player.COMMAND_PLAY_PAUSE)) {
-          isNewItemAwaitingInitialStart = false
+          transitionToInProgressIfAtStart()
           currentPlayer.playWhenReady = true
         }
       }
     } else {
       cancelDeferredPlay()
-      isNewItemAwaitingInitialStart = false
+      transitionToInProgressIfAtStart()
       currentPlayer.playWhenReady = true
     }
   }
@@ -808,7 +871,6 @@ internal constructor(
   private fun cancelDeferredPlay() {
     deferredPlayJob?.cancel()
     deferredPlayJob = null
-    isPlayPendingFirstFrame = false
   }
 
   private fun shouldDeferRewind(): Boolean =
@@ -817,12 +879,6 @@ internal constructor(
       !isMotionUnavailable &&
       !isPlaybackRangeEmpty &&
       _config.transitionDurationMs > 0L
-
-  private fun cancelDeferredRewind() {
-    deferredRewindJob?.cancel()
-    deferredRewindJob = null
-    isClippingRewindDeferred = false
-  }
 
   /**
    * Launches [action] to run once the crossfade that starts now has completed.
@@ -839,70 +895,74 @@ internal constructor(
   }
 
   /**
-   * Seeks [currentPlayer] to where motion playback starts from scratch: the photo frame if
-   * [MotionPhotoConfig.loopMode] is [MotionPhotoConfig.LOOP_MODE_FROM_PHOTO_FRAME] and applies (see
-   * [resolveStartSeekPositionMs]), otherwise the start of the playback range.
+   * Seeks [currentPlayer] to [targetOffsetMs] (`0L` for the start of the playback range, or a
+   * positive photo-frame offset in milliseconds) and updates [positionState] to
+   * [PositionState.AtStart] on success.
    *
-   * A player that cannot seek within the current item is left alone if it already reports the photo
-   * frame as its position; otherwise it seeks to the start of the range when
+   * A player that cannot seek within the current item is left alone if it already reports
+   * [targetOffsetMs] as its position; otherwise it seeks to the start of the range when
    * [fallbackToDefaultPosition] is `true`, or is left alone so a later update can apply the photo
    * frame once seeking becomes available.
    */
-  @CanIgnoreReturnValue
   private fun seekToStartPosition(
     currentPlayer: Player,
-    fallbackToDefaultPosition: Boolean = true,
-  ): Boolean {
+    targetOffsetMs: Long,
+    fallbackToDefaultPosition: Boolean,
+  ) {
     if (
       !currentPlayer.isCommandAvailable(Player.COMMAND_GET_CURRENT_MEDIA_ITEM) ||
         currentPlayer.currentMediaItem == null
     ) {
-      return false
+      return
     }
     val wasAwaitingStartSeekReady = isAwaitingStartSeekReady
-    val startPositionMs = resolvedPhotoFrameStartPositionMs(currentPlayer)
-    if (startPositionMs != C.TIME_UNSET) {
+    val hadAppliedPhotoFrame = currentHadAppliedPhotoFrame()
+    if (targetOffsetMs > 0L) {
       if (currentPlayer.isCommandAvailable(Player.COMMAND_SEEK_IN_CURRENT_MEDIA_ITEM)) {
-        currentPlayer.seekTo(startPositionMs)
-        appliedPhotoFrameStartPositionMs = startPositionMs
+        currentPlayer.seekTo(targetOffsetMs)
+        transitionPositionState(PositionState.AtStart(targetOffsetMs))
         isAwaitingStartSeekReady = currentPlayer.playbackState == Player.STATE_BUFFERING
-        if (isAwaitingStartSeekReady || wasAwaitingStartSeekReady) {
-          syncPlayWhenReady(currentPlayer)
-        }
-        return true
+        return
       }
       if (
         currentPlayer.playbackState != Player.STATE_ENDED &&
-          currentPlayer.currentPosition == startPositionMs
+          currentPlayer.currentPosition == targetOffsetMs
       ) {
-        appliedPhotoFrameStartPositionMs = startPositionMs
-        return true
+        transitionPositionState(PositionState.AtStart(targetOffsetMs))
+        return
       }
       if (!fallbackToDefaultPosition) {
-        return false
+        return
       }
     }
     if (currentPlayer.isCommandAvailable(Player.COMMAND_SEEK_TO_DEFAULT_POSITION)) {
-      val hadAppliedPhotoFrame = appliedPhotoFrameStartPositionMs != C.TIME_UNSET
-      appliedPhotoFrameStartPositionMs = C.TIME_UNSET
       currentPlayer.seekToDefaultPosition()
+      transitionPositionState(PositionState.AtStart(0L))
       isAwaitingStartSeekReady =
         (wasAwaitingStartSeekReady || hadAppliedPhotoFrame) &&
           currentPlayer.playbackState == Player.STATE_BUFFERING
-      if (isAwaitingStartSeekReady || wasAwaitingStartSeekReady) {
-        syncPlayWhenReady(currentPlayer)
-      }
-      return true
     }
-    return false
   }
 
-  private fun resolvedPhotoFrameStartPositionMs(currentPlayer: Player): Long {
-    if (isPlaybackRangeEmpty) {
-      return C.TIME_UNSET
+  /**
+   * Returns the effective start seek offset in milliseconds for the clipping currently loaded on
+   * [currentPlayer]. When [Player.replaceMediaItem] succeeded (or clipping already matched), this
+   * is [resolvedRange]'s [ResolvedPlaybackRange.startSeekPositionMs]; if
+   * [Player.COMMAND_CHANGE_MEDIA_ITEMS] was unavailable, it falls back to the loaded clipping so we
+   * do not seek past the player's actual clipping end.
+   */
+  private fun effectiveStartSeekPositionMs(
+    currentPlayer: Player,
+    resolvedRange: ResolvedPlaybackRange,
+  ): Long {
+    val loadedMediaItem = getMatchingMediaItemFromPlayer(currentPlayer) ?: return 0L
+    val loadedClipping = loadedMediaItem.clippingConfiguration
+    if (
+      loadedClipping.startPositionUs == resolvedRange.startPositionUs &&
+        loadedClipping.endPositionUs == resolvedRange.clippingEndPositionUs
+    ) {
+      return resolvedRange.startSeekPositionMs
     }
-    val loadedClipping =
-      getMatchingMediaItemFromPlayer(currentPlayer)?.clippingConfiguration ?: return C.TIME_UNSET
     val activeRange = appliedRange
     val endPositionUs =
       if (
@@ -914,15 +974,14 @@ internal constructor(
       } else {
         loadedClipping.endPositionUs
       }
-    val offsetMs =
-      resolveStartSeekPositionMs(
-        loopMode = _config.loopMode,
-        startPositionUs = loadedClipping.startPositionUs,
-        endPositionUs = endPositionUs,
-        photoPresentationTimestampUs = photoPresentationTimestampUs,
-        videoDurationUs = videoDurationUs,
-      )
-    return if (offsetMs > 0L) offsetMs else C.TIME_UNSET
+    return resolveStartSeekPositionMs(
+      loopMode = _config.loopMode,
+      startPositionUs = loadedClipping.startPositionUs,
+      endPositionUs = endPositionUs,
+      photoPresentationTimestampUs =
+        effectivePhotoPresentationTimestampUs(_config, photoPresentationTimestampUs),
+      videoDurationUs = videoDurationUs,
+    )
   }
 
   /**
@@ -966,56 +1025,38 @@ internal constructor(
     }
     val timeline = currentPlayer.currentTimeline
     val window = timeline.getWindow(currentPlayer.currentMediaItemIndex, Timeline.Window())
-    val durationMs =
-      timeline.getPeriod(window.firstPeriodIndex, Timeline.Period()).originalDurationMs
+    val period = timeline.getPeriod(window.firstPeriodIndex, Timeline.Period())
+    val durationMs = period.originalDurationMs
+    if (period.isPlaceholder && durationMs == C.TIME_UNSET) {
+      return false
+    }
     videoDurationUs = if (durationMs != C.TIME_UNSET) Util.msToUs(durationMs) else C.TIME_UNSET
     return videoDurationUs != previousVideoDurationUs
   }
 
+  /**
+   * Ensures [mediaItem] is loaded on [currentPlayer] with the clipping implied by [resolvedRange]
+   * (updating it in place via [Player.replaceMediaItem] when already loaded), and returns whether
+   * the item on [currentPlayer] was updated.
+   */
   @CanIgnoreReturnValue
-  private fun syncMediaItem(currentPlayer: Player): Boolean {
-    val areTracksKnownOrUnavailable =
-      hasKnownTracks || !currentPlayer.isCommandAvailable(Player.COMMAND_GET_TRACKS)
-    val resolvedRange =
-      resolvePlaybackRange(
-        config = _config,
-        videoDurationUs = videoDurationUs,
-        photoPresentationTimestampUs = photoPresentationTimestampUs,
-        areTracksKnownOrUnavailable = areTracksKnownOrUnavailable,
-      )
-    if (resolvedRange.didFallbackToEndOfVideo && !hasWarnedAboutPhotoFrameFallback) {
-      hasWarnedAboutPhotoFrameFallback = true
-      Log.w(
-        TAG,
-        "Boundary.PHOTO_FRAME requested but no usable MotionPhotoMetadata is available; treating" +
-          " the still photo as the last frame of the video.",
-      )
-    }
+  private fun syncMediaItem(currentPlayer: Player, resolvedRange: ResolvedPlaybackRange): Boolean {
     val loadedMediaItem = getMatchingMediaItemFromPlayer(currentPlayer)
     if (resolvedRange.isEmpty) {
-      val didUpdateMediaItem =
-        // Ensure mediaItem is set on the player when boundaries cannot be resolved until the
-        // player prepares the item and reports its timeline.
-        loadedMediaItem == null && syncMediaItem(currentPlayer, mediaItem.clippingConfiguration)
-      if (!isMotionHidden && !_config.resumeVideoFromPreviousPosition) {
-        isRewindPending = true
+      if (
+        loadedMediaItem != null || !currentPlayer.isCommandAvailable(Player.COMMAND_SET_MEDIA_ITEM)
+      ) {
+        return false
       }
-      isPlaybackRangeEmpty = true
-      syncPlaybackState(currentPlayer)
-      return didUpdateMediaItem
-    }
-    val wasPlaybackRangeEmpty = isPlaybackRangeEmpty
-    isPlaybackRangeEmpty = false
-    // Record an idle player's pending rewind before the in-place clipping update below, so a
-    // rewind there (for example on a start change) clears the flag instead of seeking again in
-    // syncMotion().
-    if (
-      wasPlaybackRangeEmpty &&
-        !isPhotoTarget &&
-        currentPlayer.playbackState == Player.STATE_IDLE &&
-        !_config.resumeVideoFromPreviousPosition
-    ) {
-      isRewindPending = true
+      // Ensure mediaItem is set on the player when boundaries cannot be resolved until the
+      // player prepares the item and reports its timeline.
+      transitionPositionState(PositionState.AtStart(0L))
+      currentPlayer.setMediaItem(mediaItem)
+      updateMotionAvailability(currentPlayer)
+      appliedRange = null
+      hasRenderedFirstFrame = false
+      isAwaitingStartSeekReady = false
+      return true
     }
     // The state owns the clipping of mediaItem: a caller-supplied end position could otherwise end
     // up before a start position resolved relative to the end of the video.
@@ -1025,106 +1066,94 @@ internal constructor(
         .setStartPositionUs(resolvedRange.startPositionUs)
         .setEndPositionUs(resolvedRange.clippingEndPositionUs)
         .build()
-    val isClippingAlreadyLoaded = clippingConfiguration == loadedMediaItem?.clippingConfiguration
-    if (isClippingAlreadyLoaded) {
-      appliedRange = resolvedRange
-    }
-    val didUpdateMediaItem =
-      !isClippingAlreadyLoaded &&
-        syncMediaItem(
-          currentPlayer,
-          clippingConfiguration,
-          resolvedRange = resolvedRange,
-          wasPlaybackRangeEmpty = wasPlaybackRangeEmpty,
-        )
-    if (didUpdateMediaItem && loadedMediaItem == null && !wasPlaybackRangeEmpty) {
-      // The first frame of the newly set item renders underneath the still photo before motion
-      // resumes.
-      syncPlayWhenReady(currentPlayer)
-    }
-    if (!didUpdateMediaItem) {
-      reconcileStartPosition(currentPlayer, allowAfterFirstFrame = wasPlaybackRangeEmpty)
-    }
-    if (wasPlaybackRangeEmpty) {
-      if (isPhotoTarget) {
-        syncStillPhoto(currentPlayer)
-      } else {
-        syncMotion(currentPlayer, allowPrepareOnError = false)
-      }
-    }
-    return didUpdateMediaItem
-  }
-
-  /**
-   * Sets [mediaItem] with [clippingConfiguration] on [currentPlayer], or updates its clipping in
-   * place via [Player.replaceMediaItem] if [mediaItem] is already loaded, and returns whether the
-   * item on [currentPlayer] was updated.
-   *
-   * An in-place update that keeps the start position preserves the current playback position
-   * (unless [isPhotoTarget] and [isRewindPending] are `true`, or the current position is at or
-   * beyond the new end position), while a change of the start position restarts from scratch. When
-   * a deferred rewind is already in flight, seeking is left to that rewind once the crossfade
-   * completes.
-   */
-  private fun syncMediaItem(
-    currentPlayer: Player,
-    clippingConfiguration: MediaItem.ClippingConfiguration,
-    resolvedRange: ResolvedPlaybackRange? = null,
-    wasPlaybackRangeEmpty: Boolean = false,
-  ): Boolean {
-    val clippedMediaItem =
-      mediaItem.buildUpon().setClippingConfiguration(clippingConfiguration).build()
-    val loadedMediaItem = getMatchingMediaItemFromPlayer(currentPlayer)
     if (loadedMediaItem == null) {
       if (!currentPlayer.isCommandAvailable(Player.COMMAND_SET_MEDIA_ITEM)) {
         return false
       }
-      cancelDeferredRewind()
-      isRewindPending = false
+      val clippedMediaItem =
+        mediaItem.buildUpon().setClippingConfiguration(clippingConfiguration).build()
+      transitionPositionState(PositionState.AtStart(0L))
       currentPlayer.setMediaItem(clippedMediaItem)
+      updateMotionAvailability(currentPlayer)
       appliedRange = resolvedRange
       hasRenderedFirstFrame = false
       isAwaitingStartSeekReady = false
-      appliedPhotoFrameStartPositionMs = C.TIME_UNSET
-      isNewItemAwaitingInitialStart = true
       return true
+    }
+    if (loadedMediaItem.clippingConfiguration == clippingConfiguration) {
+      appliedRange = resolvedRange
+      return false
     }
     if (!currentPlayer.isCommandAvailable(Player.COMMAND_CHANGE_MEDIA_ITEMS)) {
       return false
     }
-    val previousClippingConfiguration = loadedMediaItem.clippingConfiguration
+    val previousClipping = loadedMediaItem.clippingConfiguration
+    val clippedMediaItem =
+      mediaItem.buildUpon().setClippingConfiguration(clippingConfiguration).build()
     currentPlayer.replaceMediaItem(0, clippedMediaItem)
     appliedRange = resolvedRange
-    val endPositionUs = resolvedRange?.endPositionUs ?: clippingConfiguration.endPositionUs
+    val didStartChange = previousClipping.startPositionUs != clippingConfiguration.startPositionUs
     val isCurrentPositionPastEnd =
-      if (
-        previousClippingConfiguration.startPositionUs == clippingConfiguration.startPositionUs &&
-          endPositionUs != C.TIME_END_OF_SOURCE
-      ) {
-        val rangeDurationUs = endPositionUs - clippingConfiguration.startPositionUs
-        Util.msToUs(currentPlayer.currentPosition) >= rangeDurationUs
-      } else {
-        false
-      }
-    val didStartChange =
-      previousClippingConfiguration.startPositionUs != clippingConfiguration.startPositionUs
-    if (didStartChange) {
-      isNewItemAwaitingInitialStart = true
-    }
+      !didStartChange &&
+        resolvedRange.endPositionUs != C.TIME_END_OF_SOURCE &&
+        Util.msToUs(currentPlayer.currentPosition) >=
+          resolvedRange.endPositionUs - clippingConfiguration.startPositionUs
     val isClippingRewindRequired = didStartChange || isCurrentPositionPastEnd
-    if (deferredRewindJob != null) {
+    val currentPositionState = positionState
+    if (currentPositionState is PositionState.RewindDeferred) {
       if (isClippingRewindRequired) {
-        isClippingRewindDeferred = true
+        currentPositionState.isClippingRewindRequired = true
       }
-      // The deferred rewind seeks to the new start once the crossfade has completed.
       return true
     }
-    if (isClippingRewindRequired || (isPhotoTarget && isRewindPending)) {
-      rewind(currentPlayer)
-    } else {
-      reconcileStartPosition(currentPlayer, allowAfterFirstFrame = wasPlaybackRangeEmpty)
+    if (isClippingRewindRequired) {
+      transitionToNeedsRewind(isClippingRewindRequired = true)
     }
     return true
+  }
+
+  private sealed interface PositionState {
+    /** The playback position rests at the start position. */
+    class AtStart(val appliedOffsetMs: Long) : PositionState
+
+    /**
+     * The playback position is stale, and a seek to the start position is owed as soon as possible.
+     */
+    class NeedsRewind(
+      val hadAppliedPhotoFrame: Boolean = false,
+      val isClippingRewindRequired: Boolean = false,
+    ) : PositionState
+
+    /**
+     * The playback position is stale, and the seek to the start position waits until the crossfade
+     * back to the still photo has completed.
+     */
+    class RewindDeferred(
+      val job: Job,
+      val hadAppliedPhotoFrame: Boolean = false,
+      var isClippingRewindRequired: Boolean = false,
+    ) : PositionState
+
+    /** The playback position has progressed, or is being preserved for a preloaded player. */
+    object InProgress : PositionState
+  }
+
+  /**
+   * Policy deciding whether [reconcile] may call [Player.prepare] on an idle player, ordered from
+   * least to most permissive.
+   */
+  private enum class PreparePolicy {
+    /** Never call [Player.prepare]. */
+    NONE,
+    /** Call [Player.prepare] only when the player has no [Player.getPlayerError]. */
+    REQUIRE_NO_ERROR,
+    /**
+     * Call [Player.prepare] when the player has no [Player.getPlayerError], or when [syncMediaItem]
+     * just updated the player's media item.
+     */
+    REQUIRE_NO_ERROR_OR_ITEM_UPDATE,
+    /** Always call [Player.prepare], including to retry after a [Player.getPlayerError]. */
+    ALWAYS,
   }
 
   private enum class MotionTarget {
@@ -1181,6 +1210,16 @@ internal data class ResolvedPlaybackRange(
 // interval (about 8ms at 120fps), so no neighbouring frame is included.
 internal const val PHOTO_FRAME_TIMESTAMP_TOLERANCE_US = 1_000L
 
+private fun effectivePhotoPresentationTimestampUs(
+  config: MotionPhotoConfig,
+  metadataPhotoPresentationTimestampUs: Long,
+): Long =
+  if (config.photoFrameTimestampMs != C.TIME_UNSET) {
+    Util.msToUs(config.photoFrameTimestampMs)
+  } else {
+    metadataPhotoPresentationTimestampUs
+  }
+
 /**
  * Resolves [config]'s playback boundaries and initial start seek position from [videoDurationUs],
  * [photoPresentationTimestampUs], and [areTracksKnownOrUnavailable].
@@ -1191,16 +1230,18 @@ internal fun resolvePlaybackRange(
   photoPresentationTimestampUs: Long,
   areTracksKnownOrUnavailable: Boolean,
 ): ResolvedPlaybackRange {
+  val effectivePhotoTimestampUs =
+    effectivePhotoPresentationTimestampUs(config, photoPresentationTimestampUs)
   val startFallback =
     shouldFallbackToEndOfVideo(
       config.rangeStart,
-      photoPresentationTimestampUs,
+      effectivePhotoTimestampUs,
       areTracksKnownOrUnavailable,
     )
   val endFallback =
     shouldFallbackToEndOfVideo(
       config.rangeEnd,
-      photoPresentationTimestampUs,
+      effectivePhotoTimestampUs,
       areTracksKnownOrUnavailable,
     )
   val startBoundary =
@@ -1217,9 +1258,8 @@ internal fun resolvePlaybackRange(
     }
 
   val startPositionUs =
-    resolveStartPositionUs(startBoundary, photoPresentationTimestampUs, videoDurationUs)
-  val endPositionUs =
-    resolveEndPositionUs(endBoundary, photoPresentationTimestampUs, videoDurationUs)
+    resolveStartPositionUs(startBoundary, effectivePhotoTimestampUs, videoDurationUs)
+  val endPositionUs = resolveEndPositionUs(endBoundary, effectivePhotoTimestampUs, videoDurationUs)
   val isStartOutOfBoundsOrUnset =
     startPositionUs == C.TIME_UNSET ||
       (videoDurationUs != C.TIME_UNSET && startPositionUs >= videoDurationUs)
@@ -1249,7 +1289,7 @@ internal fun resolvePlaybackRange(
       loopMode = config.loopMode,
       startPositionUs = startPositionUs,
       endPositionUs = endPositionUs,
-      photoPresentationTimestampUs = photoPresentationTimestampUs,
+      photoPresentationTimestampUs = effectivePhotoTimestampUs,
       videoDurationUs = videoDurationUs,
     )
   return ResolvedPlaybackRange(
@@ -1363,14 +1403,15 @@ private fun resolveStartSeekPositionMs(
  *   [LOOP_MODE_FROM_PHOTO_FRAME], playback loops continuously and starts from scratch at the still
  *   photo frame (when playback begins or rewinds after returning to the still photo) so that the
  *   crossfade from the photo reveals the matching video frame, continues to [rangeEnd], and wraps
- *   around to [rangeStart] so the whole range is still played; if container metadata has no usable
- *   timestamp, or it does not lie strictly inside the playback range, playback falls back to
- *   starting from [rangeStart] (unlike setting [rangeStart] to [Boundary.PHOTO_FRAME], which leaves
- *   an empty range when metadata is absent). [LOOP_MODE_FROM_PHOTO_FRAME] requires a [Player] that
- *   can seek within the item ([Player.COMMAND_SEEK_IN_CURRENT_MEDIA_ITEM]), which `ExoPlayer` can
- *   for motion photos. For looping modes, if the [Player] supports neither
- *   [Player.COMMAND_SET_REPEAT_MODE] nor [Player.COMMAND_SEEK_TO_DEFAULT_POSITION], playback
- *   returns to the still photo instead of looping.
+ *   around to [rangeStart] so the whole range is still played; if neither container metadata nor
+ *   [photoFrameTimestampMs] provides a usable timestamp, or it does not lie strictly inside the
+ *   playback range, playback falls back to starting from [rangeStart] (unlike setting [rangeStart]
+ *   to [Boundary.PHOTO_FRAME], which leaves an empty range when no timestamp is available).
+ *   [LOOP_MODE_FROM_PHOTO_FRAME] requires a [Player] that can seek within the item
+ *   ([Player.COMMAND_SEEK_IN_CURRENT_MEDIA_ITEM]), which `ExoPlayer` can for motion photos. For
+ *   looping modes, if the [Player] supports neither [Player.COMMAND_SET_REPEAT_MODE] nor
+ *   [Player.COMMAND_SEEK_TO_DEFAULT_POSITION], playback returns to the still photo instead of
+ *   looping.
  * @property resumeVideoFromPreviousPosition Whether resuming motion playback should continue from
  *   the paused position rather than rewinding to where motion starts from scratch (see [loopMode])
  *   when returning to the still photo. When `false`, the rewind is deferred until the crossfade to
@@ -1387,9 +1428,12 @@ private fun resolveStartSeekPositionMs(
  *   of the video is clamped to it by the player. An end position at or before the start position
  *   (including [Boundary.START_OF_VIDEO] with a non-positive offset) leaves nothing to play, so the
  *   still photo stays visible without mutating the requested motion state.
+ * @property photoFrameTimestampMs An optional presentation timestamp in milliseconds for the key
+ *   photo frame, overriding the timestamp from container metadata
+ *   ([MotionPhotoMetadata.photoPresentationTimestampUs]) when resolving [Boundary.PHOTO_FRAME] and
+ *   [LOOP_MODE_FROM_PHOTO_FRAME], or [C.TIME_UNSET] to use the metadata timestamp. Must be
+ *   [C.TIME_UNSET] or non-negative.
  */
-// TODO(b/544627271): Add custom key photo frame anchor timestamp
-// (`customImageAnchorTimestampMs`) and remaining presets in follow-up CLs.
 @Immutable
 @RestrictTo(LIBRARY_GROUP)
 class MotionPhotoConfig(
@@ -1398,10 +1442,14 @@ class MotionPhotoConfig(
   @IntRange(from = 0) val transitionDurationMs: Long = DEFAULT_TRANSITION_DURATION_MS,
   val rangeStart: Boundary = Boundary.START_OF_VIDEO,
   val rangeEnd: Boundary = Boundary.END_OF_VIDEO,
+  val photoFrameTimestampMs: Long = C.TIME_UNSET,
 ) {
 
   init {
     require(transitionDurationMs >= 0) { "transitionDurationMs must be non-negative." }
+    require(photoFrameTimestampMs == C.TIME_UNSET || photoFrameTimestampMs >= 0L) {
+      "photoFrameTimestampMs must be C.TIME_UNSET or non-negative."
+    }
     require(
       loopMode == LOOP_MODE_OFF ||
         loopMode == LOOP_MODE_FROM_RANGE_START ||
@@ -1421,6 +1469,7 @@ class MotionPhotoConfig(
     @IntRange(from = 0) transitionDurationMs: Long = this.transitionDurationMs,
     rangeStart: Boundary = this.rangeStart,
     rangeEnd: Boundary = this.rangeEnd,
+    photoFrameTimestampMs: Long = this.photoFrameTimestampMs,
   ): MotionPhotoConfig =
     MotionPhotoConfig(
       loopMode = loopMode,
@@ -1428,6 +1477,7 @@ class MotionPhotoConfig(
       transitionDurationMs = transitionDurationMs,
       rangeStart = rangeStart,
       rangeEnd = rangeEnd,
+      photoFrameTimestampMs = photoFrameTimestampMs,
     )
 
   override fun equals(other: Any?): Boolean {
@@ -1437,7 +1487,8 @@ class MotionPhotoConfig(
       resumeVideoFromPreviousPosition == other.resumeVideoFromPreviousPosition &&
       transitionDurationMs == other.transitionDurationMs &&
       rangeStart == other.rangeStart &&
-      rangeEnd == other.rangeEnd
+      rangeEnd == other.rangeEnd &&
+      photoFrameTimestampMs == other.photoFrameTimestampMs
   }
 
   override fun hashCode(): Int {
@@ -1446,6 +1497,7 @@ class MotionPhotoConfig(
     result = 31 * result + transitionDurationMs.hashCode()
     result = 31 * result + rangeStart.hashCode()
     result = 31 * result + rangeEnd.hashCode()
+    result = 31 * result + photoFrameTimestampMs.hashCode()
     return result
   }
 
@@ -1520,22 +1572,23 @@ class MotionPhotoConfig(
       @JvmField val START_OF_VIDEO = Boundary(TYPE_START_OF_VIDEO, offsetMs = 0L)
 
       /**
-       * Boundary at the presentation timestamp of the still photo frame from container metadata
+       * Boundary at the presentation timestamp of the still photo frame from
+       * [MotionPhotoConfig.photoFrameTimestampMs] if set, or otherwise from container metadata
        * ([MotionPhotoMetadata.photoPresentationTimestampUs]). A photo frame at or before the start
        * position leaves nothing to play when used as the end, and a photo frame at or beyond the
        * end of the video leaves nothing to play when used as the start, whereas a photo frame end
        * beyond the end of the video is clamped to it by the player.
        *
-       * Once the tracks of the item are known to carry no usable metadata, or if the player cannot
-       * report tracks, the still photo is treated as the last frame of the video: the boundary
-       * falls back to [END_OF_VIDEO], keeping [offsetMs]. For example,
-       * [MotionPhotoConfig.PLAY_TO_PHOTO] degrades to the whole video, a start of
-       * `Boundary.PHOTO_FRAME.minusMs(300L)` with an end of `Boundary.PHOTO_FRAME.plusMs(300L)`
-       * degrades to the last 300ms of the video, and a start at the photo frame itself leaves
-       * nothing to play. The timestamp is read from the track metadata the extractor exposes via
-       * `Format.metadata` on a direct in-process [Player] such as `ExoPlayer` (`MediaController` is
-       * not supported); a [Player] implementation or source that does not expose `Format` metadata
-       * triggers the fallback.
+       * When [MotionPhotoConfig.photoFrameTimestampMs] is [C.TIME_UNSET], once the tracks of the
+       * item are known to carry no usable metadata, or if the player cannot report tracks, the
+       * still photo is treated as the last frame of the video: the boundary falls back to
+       * [END_OF_VIDEO], keeping [offsetMs]. For example, [MotionPhotoConfig.PLAY_TO_PHOTO] degrades
+       * to the whole video, a start of `Boundary.PHOTO_FRAME.minusMs(300L)` with an end of
+       * `Boundary.PHOTO_FRAME.plusMs(300L)` degrades to the last 300ms of the video, and a start at
+       * the photo frame itself leaves nothing to play. Container metadata timestamps are read from
+       * the track metadata the extractor exposes via `Format.metadata`; a [Player] implementation
+       * or source that does not expose `Format` metadata triggers the fallback unless
+       * [MotionPhotoConfig.photoFrameTimestampMs] is set (which suppresses the fallback).
        */
       @JvmField val PHOTO_FRAME = Boundary(TYPE_PHOTO_FRAME, offsetMs = 0L)
 
@@ -1553,9 +1606,9 @@ class MotionPhotoConfig(
 
     /**
      * Loop the configured playback range continuously, starting from the still photo frame when its
-     * timestamp is known from container metadata and lies strictly inside the playback range (and
-     * wrapping around to [rangeStart] after reaching [rangeEnd]), or starting from [rangeStart]
-     * otherwise.
+     * timestamp is known from container metadata or [photoFrameTimestampMs] and lies strictly
+     * inside the playback range (and wrapping around to [rangeStart] after reaching [rangeEnd]), or
+     * starting from [rangeStart] otherwise.
      */
     const val LOOP_MODE_FROM_PHOTO_FRAME = 2
 
@@ -1568,9 +1621,9 @@ class MotionPhotoConfig(
     /**
      * Configuration preset that plays motion from the start of the video up to the key photo frame
      * ([Boundary.PHOTO_FRAME]) and returns to the still photo. A photo frame at the start of the
-     * video (`photoPresentationTimestampUs == 0`) leaves nothing to play, so the still photo stays
-     * visible. If no usable `MotionPhotoMetadata` is available, [Boundary.PHOTO_FRAME] falls back
-     * to [Boundary.END_OF_VIDEO] so the full video plays instead.
+     * video (`0ms`) leaves nothing to play, so the still photo stays visible. If neither
+     * [photoFrameTimestampMs] nor usable `MotionPhotoMetadata` is available, [Boundary.PHOTO_FRAME]
+     * falls back to [Boundary.END_OF_VIDEO] so the full video plays instead.
      */
     @JvmField
     val PLAY_TO_PHOTO =

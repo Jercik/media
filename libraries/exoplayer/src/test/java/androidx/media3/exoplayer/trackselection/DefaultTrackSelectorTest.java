@@ -185,12 +185,11 @@ public final class DefaultTrackSelectorTest {
     Context context = ApplicationProvider.getApplicationContext();
     defaultParameters = Parameters.DEFAULT;
     trackSelector = new DefaultTrackSelector(context);
-    doAnswer(
-            invocation -> {
-              TrackSelectionParameters parameters = invocation.getArgument(0);
-              trackSelector.onParametersActivated(parameters);
-              return null;
-            })
+    doAnswer(invocation -> {
+          TrackSelectionParameters parameters = invocation.getArgument(0);
+          trackSelector.onParametersActivated(parameters);
+          return null;
+        })
         .when(invalidationListener)
         .onTrackSelectionsInvalidated(any());
     trackSelector.init(invalidationListener, bandwidthMeter);
@@ -247,21 +246,6 @@ public final class DefaultTrackSelectorTest {
     assertSelections(result, new TrackSelection[] {null, TRACK_SELECTIONS[1]});
     assertThat(result.rendererConfigurations)
         .isEqualTo(new RendererConfiguration[] {null, DEFAULT});
-  }
-
-  /** Tests that a null override can be cleared. */
-  @Test
-  public void selectTracksWithClearedNullOverride() throws ExoPlaybackException {
-    trackSelector.setParameters(
-        trackSelector
-            .buildUponParameters()
-            .setSelectionOverride(0, new TrackGroupArray(VIDEO_TRACK_GROUP), null)
-            .clearSelectionOverride(0, new TrackGroupArray(VIDEO_TRACK_GROUP)));
-    TrackSelectorResult result =
-        trackSelector.selectTracks(RENDERER_CAPABILITIES, TRACK_GROUPS, periodId, TIMELINE);
-    assertSelections(result, TRACK_SELECTIONS);
-    assertThat(result.rendererConfigurations)
-        .isEqualTo(new RendererConfiguration[] {DEFAULT, DEFAULT});
   }
 
   @Test

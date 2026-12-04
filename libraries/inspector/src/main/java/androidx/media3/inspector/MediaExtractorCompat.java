@@ -310,6 +310,9 @@ public final class MediaExtractorCompat {
   /**
    * Sets the data source using the media stream obtained from the given {@link MediaDataSource}.
    *
+   * <p>Note: This extractor is responsible for closing the {@link MediaDataSource} when {@link
+   * #release()} is called, or if setting the data source fails.
+   *
    * @param mediaDataSource The {@link MediaDataSource} to extract media from.
    * @throws IOException If an error occurs while extracting the media.
    * @throws UnrecognizedInputFormatException If none of the available extractors successfully
@@ -378,6 +381,10 @@ public final class MediaExtractorCompat {
   /**
    * All selected tracks seek near the requested {@code timeUs} according to the specified {@code
    * mode}.
+   *
+   * @param timeUs The time to seek to, in microseconds.
+   * @param mode The {@link SeekMode}.
+   * @throws IllegalArgumentException If {@code mode} is not a valid {@link SeekMode}.
    */
   public void seekTo(long timeUs, @SeekMode int mode) {
     delegate.seekTo(timeUs, mode);
