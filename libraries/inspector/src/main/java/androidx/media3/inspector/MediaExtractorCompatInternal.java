@@ -31,6 +31,7 @@ import android.content.ContentResolver;
 import android.content.Context;
 import android.content.res.AssetFileDescriptor;
 import android.media.MediaCodec;
+import android.media.MediaCodecInfo.CodecProfileLevel;
 import android.media.MediaDataSource;
 import android.media.MediaExtractor;
 import android.media.MediaFormat;
@@ -50,14 +51,19 @@ import androidx.media3.common.ParserException;
 import androidx.media3.common.util.CodecSpecificDataUtil;
 import androidx.media3.common.util.Log;
 import androidx.media3.common.util.MediaFormatUtil;
+import androidx.media3.common.util.ParsableBitArray;
+import androidx.media3.common.util.UriUtil;
 import androidx.media3.common.util.Util;
+import androidx.media3.container.NalUnitUtil;
 import androidx.media3.datasource.DataSource;
 import androidx.media3.datasource.DataSourceUtil;
 import androidx.media3.datasource.DataSpec;
 import androidx.media3.datasource.FileDescriptorDataSource;
 import androidx.media3.datasource.MediaDataSourceAdapter;
+import androidx.media3.datasource.TransferListener;
 import androidx.media3.decoder.CryptoInfo;
 import androidx.media3.decoder.DecoderInputBuffer;
+import androidx.media3.decoder.DecoderInputBuffer.InsufficientCapacityException;
 import androidx.media3.exoplayer.FormatHolder;
 import androidx.media3.exoplayer.mediacodec.MediaCodecUtil;
 import androidx.media3.exoplayer.source.ProgressiveMediaExtractor;
@@ -66,6 +72,7 @@ import androidx.media3.exoplayer.source.SampleStream.ReadDataResult;
 import androidx.media3.exoplayer.source.UnrecognizedInputFormatException;
 import androidx.media3.exoplayer.upstream.Allocator;
 import androidx.media3.exoplayer.upstream.DefaultAllocator;
+import androidx.media3.extractor.Av1Config;
 import androidx.media3.extractor.DiscardingTrackOutput;
 import androidx.media3.extractor.Extractor;
 import androidx.media3.extractor.Extractor.ReadResult;
@@ -77,6 +84,8 @@ import androidx.media3.extractor.SeekPoint;
 import androidx.media3.extractor.TrackAwareSeekMap;
 import androidx.media3.extractor.TrackOutput;
 import androidx.media3.extractor.mp4.PsshAtomUtil;
+import com.google.common.collect.ImmutableList;
+import java.io.File;
 import java.io.FileDescriptor;
 import java.io.FileNotFoundException;
 import java.io.IOException;
@@ -87,8 +96,11 @@ import java.util.Arrays;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import org.checkerframework.checker.nullness.qual.EnsuresNonNullIf;
 import org.jspecify.annotations.Nullable;
 
@@ -105,6 +117,10 @@ import org.jspecify.annotations.Nullable;
 
   private static final String TAG = "MediaExtractorCompatInt";
 
+  /** Matches the {@code avc1.PPCCLL} form of an AVC codecs string, capturing {@code CC}. */
+  private static final Pattern AVC_CODECS_PATTERN =
+      Pattern.compile("^avc[12]\\.[0-9a-fA-F]{2}([0-9a-fA-F]{2})[0-9a-fA-F]{2}$");
+
   private final ProgressiveMediaExtractor progressiveMediaExtractor;
   private final DataSource.Factory dataSourceFactory;
   private final PositionHolder positionHolder;
@@ -115,10 +131,15 @@ import org.jspecify.annotations.Nullable;
   private final FormatHolder formatHolder;
   private final DecoderInputBuffer sampleHolderWithBufferReplacementDisabled;
   private final Set<Integer> selectedTrackIndices;
+  private final TransferListener transferListener;
 
   private boolean hasBeenPrepared;
   private long offsetInCurrentFile;
   private @Nullable DataSource currentDataSource;
+  private boolean isCurrentDataSourceOpen;
+  private boolean isCurrentDataSourceNetwork;
+  private @Nullable Uri currentUri;
+  private @Nullable MediaDataSource currentMediaDataSource;
   private @Nullable FileDescriptor duplicatedFileDescriptor;
   private @Nullable SeekPoint pendingSeek;
   private boolean hasReachedEndOfInput;
@@ -158,6 +179,24 @@ import org.jspecify.annotations.Nullable;
     formatHolder = new FormatHolder();
     sampleHolderWithBufferReplacementDisabled = DecoderInputBuffer.newNoDataInstance();
     selectedTrackIndices = new HashSet<>();
+    transferListener =
+        new TransferListener() {
+          @Override
+          public void onTransferInitializing(
+              DataSource source, DataSpec dataSpec, boolean isNetwork) {}
+
+          @Override
+          public void onTransferStart(DataSource source, DataSpec dataSpec, boolean isNetwork) {
+            isCurrentDataSourceNetwork = isNetwork;
+          }
+
+          @Override
+          public void onBytesTransferred(
+              DataSource source, DataSpec dataSpec, boolean isNetwork, int bytesTransferred) {}
+
+          @Override
+          public void onTransferEnd(DataSource source, DataSpec dataSpec, boolean isNetwork) {}
+        };
   }
 
   /**
@@ -166,14 +205,13 @@ import org.jspecify.annotations.Nullable;
    *
    * @param uri The content {@link Uri} to extract from.
    * @param offset The offset into the file where the data to be extracted starts, in bytes.
-   * @throws IOException If an error occurs while extracting the media.
+   * @throws IOException If an error occurs while extracting the media, or if {@code setDataSource}
+   *     has already been called on this instance.
    * @throws UnrecognizedInputFormatException If none of the available extractors successfully
    *     sniffs the input.
-   * @throws IllegalStateException If this method is called twice on the same instance.
    */
   /* package */ void setDataSource(Uri uri, long offset) throws IOException {
-    prepareDataSource(
-        dataSourceFactory.createDataSource(), buildDataSpec(uri, /* position= */ offset));
+    setDataSource(uri, offset, /* headers= */ null);
   }
 
   /**
@@ -184,10 +222,10 @@ import org.jspecify.annotations.Nullable;
    * do so immediately after this method returns.
    *
    * @param assetFileDescriptor The {@link AssetFileDescriptor} for the file to extract from.
-   * @throws IOException If an error occurs while extracting the media.
+   * @throws IOException If an error occurs while extracting the media, or if {@code setDataSource}
+   *     has already been called on this instance.
    * @throws UnrecognizedInputFormatException If none of the available extractors successfully
    *     sniffs the input.
-   * @throws IllegalStateException If this method is called twice on the same instance.
    */
   /* package */ void setDataSource(AssetFileDescriptor assetFileDescriptor) throws IOException {
     // Using getDeclaredLength() to match platform behavior, even though it may result in reading
@@ -211,10 +249,10 @@ import org.jspecify.annotations.Nullable;
    * immediately after this method returns.
    *
    * @param fileDescriptor The {@link FileDescriptor} for the file to extract from.
-   * @throws IOException If an error occurs while extracting the media.
+   * @throws IOException If an error occurs while extracting the media, or if {@code setDataSource}
+   *     has already been called on this instance.
    * @throws UnrecognizedInputFormatException If none of the available extractors successfully
    *     sniffs the input.
-   * @throws IllegalStateException If this method is called twice on the same instance.
    */
   /* package */ void setDataSource(FileDescriptor fileDescriptor) throws IOException {
     setDataSource(fileDescriptor, /* offset= */ 0, /* length= */ C.LENGTH_UNSET);
@@ -231,14 +269,16 @@ import org.jspecify.annotations.Nullable;
    * @param offset The offset into the file where the data to be extracted starts, in bytes.
    * @param length The length of the data to be extracted, in bytes, or {@link C#LENGTH_UNSET} if it
    *     is unknown.
-   * @throws IOException If an error occurs while extracting the media.
+   * @throws IOException If an error occurs while extracting the media, or if {@code setDataSource}
+   *     has already been called on this instance.
    * @throws UnrecognizedInputFormatException If none of the available extractors successfully
    *     sniffs the input.
-   * @throws IllegalStateException If this method is called twice on the same instance.
    */
   /* package */ void setDataSource(FileDescriptor fileDescriptor, long offset, long length)
       throws IOException {
-    checkState(!hasBeenPrepared);
+    // Use checkArgument to throw IllegalArgumentException, matching platform MediaExtractor.
+    checkArgument(fileDescriptor != null);
+    checkDataSourceNotSet();
     try {
       duplicatedFileDescriptor = Os.dup(fileDescriptor);
     } catch (ErrnoException e) {
@@ -257,15 +297,16 @@ import org.jspecify.annotations.Nullable;
    * @param uri The {@linkplain Uri content URI} of the media to extract from.
    * @param headers An optional {@link Map} of HTTP request headers to include when fetching the
    *     data, or {@code null} if no headers are to be included.
-   * @throws IOException If an error occurs while extracting the media.
+   * @throws IOException If an error occurs while extracting the media, or if {@code setDataSource}
+   *     has already been called on this instance.
    * @throws UnrecognizedInputFormatException If none of the available extractors successfully
    *     sniffs the input.
-   * @throws IllegalStateException If this method is called twice on the same instance.
    */
   /* package */ void setDataSource(Context context, Uri uri, @Nullable Map<String, String> headers)
       throws IOException {
+    checkDataSourceNotSet();
     if (Util.isLocalFileUri(uri)) {
-      setDataSource(checkNotNull(uri.getPath()));
+      setDataSource(uri, /* offset= */ 0);
       return;
     }
 
@@ -277,21 +318,22 @@ import org.jspecify.annotations.Nullable;
         return;
       }
     } catch (SecurityException | FileNotFoundException e) {
-      // Fall back to using the URI as a string if the file is not found or the mode is invalid
+      // Fall back to opening the URI via the DataSource if the file is not found or the mode is
+      // invalid.
     }
 
-    // Assume the URI is an HTTP URL and use it with optional headers
-    setDataSource(uri.toString(), headers);
+    // Assume the URI is an HTTP URL and use it with optional headers.
+    setDataSource(uri, /* offset= */ 0, headers);
   }
 
   /**
    * Sets the data source using the media stream obtained from the given file path or HTTP URL.
    *
    * @param path The path of the file, or the HTTP URL, to extract media from.
-   * @throws IOException If an error occurs while extracting the media.
+   * @throws IOException If an error occurs while extracting the media, or if {@code setDataSource}
+   *     has already been called on this instance.
    * @throws UnrecognizedInputFormatException If none of the available extractors successfully
    *     sniffs the input.
-   * @throws IllegalStateException If this method is called twice on the same instance.
    */
   /* package */ void setDataSource(String path) throws IOException {
     setDataSource(path, /* headers= */ null);
@@ -304,33 +346,60 @@ import org.jspecify.annotations.Nullable;
    * @param path The path of the file, or the HTTP URL, to extract media from.
    * @param headers An optional {@link Map} of HTTP request headers to include when fetching the
    *     data, or {@code null} if no headers are to be included.
-   * @throws IOException If an error occurs while extracting the media.
+   * @throws IOException If an error occurs while extracting the media, or if {@code setDataSource}
+   *     has already been called on this instance.
    * @throws UnrecognizedInputFormatException If none of the available extractors successfully
    *     sniffs the input.
-   * @throws IllegalStateException If this method is called twice on the same instance.
    */
   /* package */ void setDataSource(String path, @Nullable Map<String, String> headers)
       throws IOException {
-    httpRequestHeaders = headers;
-    prepareDataSource(
-        dataSourceFactory.createDataSource(), buildDataSpec(Uri.parse(path), /* position= */ 0));
+    Uri uri =
+        path.isEmpty() || UriUtil.isAbsolute(path) ? Uri.parse(path) : Uri.fromFile(new File(path));
+    setDataSource(uri, /* offset= */ 0, headers);
   }
 
   /**
    * Sets the data source using the media stream obtained from the given {@link MediaDataSource}.
    *
+   * <p>Note: This extractor is responsible for closing the {@link MediaDataSource} when {@link
+   * #release()} is called, or if setting the data source fails.
+   *
    * @param mediaDataSource The {@link MediaDataSource} to extract media from.
-   * @throws IOException If an error occurs while extracting the media.
+   * @throws IOException If an error occurs while extracting the media, or if {@code setDataSource}
+   *     has already been called on this instance.
    * @throws UnrecognizedInputFormatException If none of the available extractors successfully
    *     sniffs the input.
-   * @throws IllegalStateException If this method is called twice on the same instance.
    */
   /* package */ void setDataSource(MediaDataSource mediaDataSource) throws IOException {
-    // MediaDataSourceAdapter is created privately here, so TransferListeners cannot be registered.
-    // Therefore, the isNetwork parameter is hardcoded to false as it has no effect.
+    // Use checkArgument to throw IllegalArgumentException, matching platform MediaExtractor.
+    checkArgument(mediaDataSource != null);
+    try {
+      checkDataSourceNotSet();
+    } catch (IOException e) {
+      // Like the platform, close a MediaDataSource that is rejected.
+      Util.closeQuietly(mediaDataSource);
+      throw e;
+    }
+    currentMediaDataSource = mediaDataSource;
+    // Platform MediaExtractor treats MediaDataSource as uncached (getCachedDuration returns -1),
+    // so mark the adapter as non-network.
     MediaDataSourceAdapter mediaDataSourceAdapter =
         new MediaDataSourceAdapter(mediaDataSource, /* isNetwork= */ false);
     prepareDataSource(mediaDataSourceAdapter, buildDataSpec(Uri.EMPTY, /* position= */ 0));
+  }
+
+  private void setDataSource(Uri uri, long offset, @Nullable Map<String, String> headers)
+      throws IOException {
+    checkDataSourceNotSet();
+    httpRequestHeaders = headers;
+    prepareDataSource(
+        dataSourceFactory.createDataSource(), buildDataSpec(uri, /* position= */ offset));
+  }
+
+  private void checkDataSourceNotSet() throws IOException {
+    if (hasBeenPrepared) {
+      throw new IOException("setDataSource() can only be called once per instance.");
+    }
   }
 
   private void prepareDataSource(DataSource dataSource, DataSpec dataSpec) throws IOException {
@@ -339,16 +408,12 @@ import org.jspecify.annotations.Nullable;
     hasBeenPrepared = true;
     offsetInCurrentFile = dataSpec.position;
     currentDataSource = dataSource;
+    currentUri = dataSpec.uri;
 
     try {
-      long length = currentDataSource.open(dataSpec);
-      progressiveMediaExtractor.init(
-          currentDataSource,
-          checkNotNull(currentDataSource.getUri()),
-          currentDataSource.getResponseHeaders(),
-          /* position= */ 0,
-          length,
-          new ExtractorOutputImpl());
+      currentDataSource.addTransferListener(transferListener);
+      long length = openCurrentDataSource(dataSpec);
+      initProgressiveMediaExtractor(/* position= */ 0, length);
 
       boolean preparing = true;
       Throwable error = null;
@@ -404,8 +469,12 @@ import org.jspecify.annotations.Nullable;
     seekMap = null;
     pendingSeek = null;
     httpRequestHeaders = null;
-    DataSourceUtil.closeQuietly(currentDataSource);
+    closeCurrentDataSourceQuietly();
     currentDataSource = null;
+    isCurrentDataSourceNetwork = false;
+    currentUri = null;
+    Util.closeQuietly(currentMediaDataSource);
+    currentMediaDataSource = null;
     if (duplicatedFileDescriptor != null) {
       try {
         Os.close(duplicatedFileDescriptor);
@@ -470,6 +539,10 @@ import org.jspecify.annotations.Nullable;
    * mode}.
    */
   /* package */ void seekTo(long timeUs, @MediaExtractorCompat.SeekMode int mode) {
+    checkArgument(
+        mode == SEEK_TO_PREVIOUS_SYNC || mode == SEEK_TO_NEXT_SYNC || mode == SEEK_TO_CLOSEST_SYNC,
+        "Invalid seek mode: %s",
+        mode);
     if (seekMap == null || selectedTrackIndices.isEmpty()) {
       return;
     }
@@ -541,19 +614,38 @@ import org.jspecify.annotations.Nullable;
    * @param buffer the destination byte buffer.
    * @param offset The offset into the byte buffer at which to write.
    * @return the sample size, or -1 if no more samples are available.
+   * @throws IllegalArgumentException If {@code offset} is negative or greater than {@code
+   *     buffer.capacity()}, or if the sample doesn't fit into {@code buffer} starting at {@code
+   *     offset}. The position and limit of {@code buffer} are left unchanged in both cases.
    */
   /* package */ int readSampleData(ByteBuffer buffer, int offset) {
+    checkArgument(
+        offset >= 0 && offset <= buffer.capacity(),
+        "Invalid offset: %s (buffer capacity: %s)",
+        offset,
+        buffer.capacity());
     if (!advanceToSampleOrEndOfInput()) {
       return -1;
     }
+    int initialPosition = buffer.position();
+    int initialLimit = buffer.limit();
     // The platform media extractor implementation ignores the buffer's input position and limit.
     buffer.limit(buffer.capacity());
     buffer.position(offset);
     sampleHolderWithBufferReplacementDisabled.data = buffer;
+    boolean readSucceeded = false;
     try {
       peekNextSelectedTrackSample(
           sampleHolderWithBufferReplacementDisabled, /* omitSampleData= */ false);
+      readSucceeded = true;
+    } catch (InsufficientCapacityException e) {
+      throw new IllegalArgumentException(e);
     } finally {
+      if (!readSucceeded) {
+        // Like the platform, leave the buffer as it was if reading fails.
+        buffer.limit(initialLimit);
+        buffer.position(initialPosition);
+      }
       sampleHolderWithBufferReplacementDisabled.data = null;
     }
     buffer.flip();
@@ -676,7 +768,16 @@ import org.jspecify.annotations.Nullable;
    * or -1 if this information is unavailable or not applicable (i.e., no cache exists).
    */
   /* package */ long getCachedDuration() {
-    if (!advanceToSampleOrEndOfInput()) {
+    if (!isCurrentDataSourceNetwork) {
+      return -1;
+    }
+    boolean hasSample = advanceToSampleOrEndOfInput();
+    // Advancing can start a new transfer (e.g., CacheDataSource switching from network to local
+    // cache), which updates isCurrentDataSourceNetwork via transferListener.
+    if (!isCurrentDataSourceNetwork) {
+      return -1;
+    }
+    if (!hasSample) {
       return 0;
     }
 
@@ -709,7 +810,8 @@ import org.jspecify.annotations.Nullable;
    * #getCachedDuration} indicates the presence of a cache (i.e., does not return -1).
    */
   /* package */ boolean hasCacheReachedEndOfStream() {
-    return getCachedDuration() == 0;
+    long cachedDurationUs = getCachedDuration();
+    return !isCurrentDataSourceNetwork || cachedDurationUs == 0;
   }
 
   /**
@@ -818,8 +920,9 @@ import org.jspecify.annotations.Nullable;
     }
     try {
       maybeResolvePendingSeek();
-    } catch (IOException e) {
+    } catch (Exception | OutOfMemoryError e) {
       Log.w(TAG, "Treating exception as the end of input.", e);
+      hasReachedEndOfInput = true;
       return false;
     }
 
@@ -864,22 +967,66 @@ import org.jspecify.annotations.Nullable;
   }
 
   private void reopenCurrentDataSource(long newPositionInStream) throws IOException {
-    DataSource currentDataSource = checkNotNull(this.currentDataSource);
-    Uri currentUri = checkNotNull(currentDataSource.getUri());
-    DataSourceUtil.closeQuietly(currentDataSource);
-    long length =
-        currentDataSource.open(
-            buildDataSpec(currentUri, offsetInCurrentFile + newPositionInStream));
-    if (length != C.LENGTH_UNSET) {
-      length += newPositionInStream;
+    Uri currentUri = checkNotNull(this.currentUri);
+    if (newPositionInStream < 0 || newPositionInStream > Long.MAX_VALUE - offsetInCurrentFile) {
+      throw ParserException.createForMalformedContainer(
+          "Invalid seek position: " + newPositionInStream, /* cause= */ null);
     }
-    progressiveMediaExtractor.init(
-        currentDataSource,
-        currentUri,
-        currentDataSource.getResponseHeaders(),
-        newPositionInStream,
-        length,
-        new ExtractorOutputImpl());
+    closeCurrentDataSourceQuietly();
+    long length =
+        openCurrentDataSource(buildDataSpec(currentUri, offsetInCurrentFile + newPositionInStream));
+    if (length != C.LENGTH_UNSET) {
+      if (length > Long.MAX_VALUE - newPositionInStream) {
+        length = C.LENGTH_UNSET;
+      } else {
+        length += newPositionInStream;
+      }
+    }
+    initProgressiveMediaExtractor(newPositionInStream, length);
+  }
+
+  private long openCurrentDataSource(DataSpec dataSpec) throws IOException {
+    DataSource currentDataSource = checkNotNull(this.currentDataSource);
+    isCurrentDataSourceOpen = true;
+    try {
+      long length = currentDataSource.open(dataSpec);
+      return length < 0 ? C.LENGTH_UNSET : length;
+    } catch (IOException e) {
+      closeCurrentDataSourceQuietly();
+      throw e;
+    } catch (Exception | OutOfMemoryError e) {
+      closeCurrentDataSourceQuietly();
+      // Wrap unchecked exceptions and OutOfMemoryError so that failures opening the source surface
+      // as an IOException, matching the platform MediaExtractor.
+      throw new IOException("Exception encountered while opening data source.", e);
+    }
+  }
+
+  private void closeCurrentDataSourceQuietly() {
+    if (isCurrentDataSourceOpen) {
+      isCurrentDataSourceOpen = false;
+      DataSourceUtil.closeQuietly(currentDataSource);
+    }
+  }
+
+  private void initProgressiveMediaExtractor(long position, long length) throws IOException {
+    DataSource currentDataSource = checkNotNull(this.currentDataSource);
+    try {
+      progressiveMediaExtractor.init(
+          currentDataSource,
+          checkNotNull(currentDataSource.getUri()),
+          currentDataSource.getResponseHeaders(),
+          position,
+          length,
+          new ExtractorOutputImpl());
+    } catch (IOException e) {
+      throw e;
+    } catch (Exception | OutOfMemoryError e) {
+      // Wrap unchecked exceptions and OutOfMemoryError like the read loop does, so that failures
+      // while sniffing or initializing the extractor surface as a ParserException.
+      throw ParserException.createForMalformedContainer(
+          "Exception encountered while initializing extractor.", /* cause= */ e);
+    }
   }
 
   private void onSampleQueueFormatInitialized(
@@ -908,9 +1055,9 @@ import org.jspecify.annotations.Nullable;
       return; // Nothing to do.
     }
     SeekPoint pendingSeek = checkNotNull(this.pendingSeek);
+    this.pendingSeek = null;
     progressiveMediaExtractor.seek(pendingSeek.position, pendingSeek.timeUs);
     reopenCurrentDataSource(pendingSeek.position);
-    this.pendingSeek = null;
   }
 
   /**
@@ -979,30 +1126,48 @@ import org.jspecify.annotations.Nullable;
       this.compatibilityTrackMimeType = compatibilityTrackMimeType;
     }
 
-    @SuppressWarnings("InlinedApi") // For MediaFormat.KEY_CODECS_STRING
     private MediaFormat createDownstreamMediaFormat(
         FormatHolder scratchFormatHolder, DecoderInputBuffer scratchNoDataDecoderInputBuffer) {
       Format format = getFormat(scratchFormatHolder, scratchNoDataDecoderInputBuffer);
+      if (compatibilityTrackMimeType != null) {
+        format =
+            format
+                .buildUpon()
+                .setSampleMimeType(compatibilityTrackMimeType)
+                .setCodecs(getCompatibilityTrackCodecs(format, compatibilityTrackMimeType))
+                .build();
+      }
       // MediaExtractor exposes the frame rate as an integer, and omits it if it rounds to zero.
       int frameRate = Math.round(format.frameRate);
       if (frameRate <= 0 && format.frameRate != Format.NO_VALUE) {
         // MediaFormat.removeKey requires API 29, so prevent the key from being set instead.
         format = format.buildUpon().setFrameRate(Format.NO_VALUE).build();
       }
-      MediaFormat mediaFormatResult = MediaFormatUtil.createMediaFormatFromFormat(format);
+      MediaFormat mediaFormatResult =
+          MediaFormatUtil.createMediaFormatFromFormat(stripMpeghNonCsdInitializationData(format));
       if (frameRate > 0) {
         mediaFormatResult.setInteger(MediaFormat.KEY_FRAME_RATE, frameRate);
       }
-      if (compatibilityTrackMimeType != null) {
-        if (SDK_INT >= 29) {
-          mediaFormatResult.removeKey(MediaFormat.KEY_CODECS_STRING);
-        }
-        mediaFormatResult.setString(MediaFormat.KEY_MIME, compatibilityTrackMimeType);
+      if (format.language != null) {
+        // MediaExtractor reports 3-letter ISO 639-2/T language codes, whereas Format normalizes
+        // languages to BCP 47 tags (often 2-letter ISO 639-1 codes).
+        mediaFormatResult.setString(
+            MediaFormat.KEY_LANGUAGE, Util.bcp47LanguageTagToIso3(format.language));
       }
       Pair<Integer, Integer> profileAndLevel =
           CodecSpecificDataUtil.getCodecProfileAndLevel(format);
+      if (profileAndLevel == null && Objects.equals(format.sampleMimeType, MimeTypes.VIDEO_MP4V)) {
+        profileAndLevel = getMpeg4VideoProfileAndLevel(format);
+      }
       if (profileAndLevel != null) {
-        mediaFormatResult.setInteger(MediaFormat.KEY_PROFILE, profileAndLevel.first);
+        int profile = profileAndLevel.first;
+        // Platform MediaExtractor reports the constrained AVC profiles from API 27.
+        if (SDK_INT >= 27
+            && Objects.equals(format.sampleMimeType, MimeTypes.VIDEO_H264)
+            && format.codecs != null) {
+          profile = getConstrainedAvcProfile(format.codecs, profile);
+        }
+        mediaFormatResult.setInteger(MediaFormat.KEY_PROFILE, profile);
         if (profileAndLevel.second > 0) {
           mediaFormatResult.setInteger(MediaFormat.KEY_LEVEL, profileAndLevel.second);
         }
@@ -1010,7 +1175,310 @@ import org.jspecify.annotations.Nullable;
           mediaFormatResult.setInteger(MediaFormat.KEY_AAC_PROFILE, profileAndLevel.first);
         }
       }
+      maybePopulateMpeghKeys(format, mediaFormatResult);
       return mediaFormatResult;
+    }
+
+    /** Returns the codecs string of a compatibility track, or {@code null} if it is unknown. */
+    private static @Nullable String getCompatibilityTrackCodecs(
+        Format upstreamFormat, String compatibilityTrackMimeType) {
+      if (upstreamFormat.initializationData.isEmpty()) {
+        return null;
+      }
+      byte[] firstBuffer = upstreamFormat.initializationData.get(0);
+      switch (compatibilityTrackMimeType) {
+        case MimeTypes.VIDEO_H264:
+          // The header of the SPS NAL unit is followed by the profile, constraint flags and level.
+          int spsOffset =
+              NalUnitUtil.findNalUnit(firstBuffer, 0, firstBuffer.length, new boolean[3]) + 3;
+          if (spsOffset + 4 > firstBuffer.length
+              || (firstBuffer[spsOffset] & 0x9F) != NalUnitUtil.H264_NAL_UNIT_TYPE_SPS) {
+            return null;
+          }
+          return CodecSpecificDataUtil.buildAvcCodecString(
+              firstBuffer[spsOffset + 1] & 0xFF,
+              firstBuffer[spsOffset + 2] & 0xFF,
+              firstBuffer[spsOffset + 3] & 0xFF);
+        case MimeTypes.VIDEO_H265:
+          return NalUnitUtil.getH265BaseLayerCodecsString(upstreamFormat.initializationData);
+        case MimeTypes.VIDEO_AV1:
+          try {
+            @Nullable Av1Config av1Config = Av1Config.parse(firstBuffer);
+            return av1Config != null ? av1Config.codecs : null;
+          } catch (ParserException e) {
+            Log.w(TAG, "Ignoring malformed AV1 initialization data.", e);
+            return null;
+          }
+        default:
+          return null;
+      }
+    }
+
+    /**
+     * Returns the profile and level that platform {@code MediaExtractor} reports for an MPEG-4
+     * video track, or {@code null} if they are unknown.
+     */
+    private static @Nullable Pair<Integer, Integer> getMpeg4VideoProfileAndLevel(Format format) {
+      if (format.initializationData.isEmpty()) {
+        return null;
+      }
+      byte[] config = format.initializationData.get(0);
+      // The visual object sequence start code is followed by profile_and_level_indication.
+      for (int i = 0; i <= config.length - 5; i++) {
+        if (config[i] == 0
+            && config[i + 1] == 0
+            && config[i + 2] == 1
+            && config[i + 3] == (byte) 0xB0) {
+          return getMpeg4VideoProfileAndLevel(config[i + 4] & 0xFF);
+        }
+      }
+      return null;
+    }
+
+    private static @Nullable Pair<Integer, Integer> getMpeg4VideoProfileAndLevel(
+        int profileAndLevelIndication) {
+      switch (profileAndLevelIndication) {
+        case 0x01:
+          return Pair.create(CodecProfileLevel.MPEG4ProfileSimple, CodecProfileLevel.MPEG4Level1);
+        case 0x02:
+          return Pair.create(CodecProfileLevel.MPEG4ProfileSimple, CodecProfileLevel.MPEG4Level2);
+        case 0x03:
+          return Pair.create(CodecProfileLevel.MPEG4ProfileSimple, CodecProfileLevel.MPEG4Level3);
+        case 0x04:
+          return Pair.create(CodecProfileLevel.MPEG4ProfileSimple, CodecProfileLevel.MPEG4Level4a);
+        case 0x05:
+          return Pair.create(CodecProfileLevel.MPEG4ProfileSimple, CodecProfileLevel.MPEG4Level5);
+        case 0x06:
+          return Pair.create(CodecProfileLevel.MPEG4ProfileSimple, CodecProfileLevel.MPEG4Level6);
+        case 0x08:
+          return Pair.create(CodecProfileLevel.MPEG4ProfileSimple, CodecProfileLevel.MPEG4Level0);
+        case 0x09:
+          return Pair.create(CodecProfileLevel.MPEG4ProfileSimple, CodecProfileLevel.MPEG4Level0b);
+        case 0x10:
+          return Pair.create(
+              CodecProfileLevel.MPEG4ProfileSimpleScalable, CodecProfileLevel.MPEG4Level0);
+        case 0x11:
+          return Pair.create(
+              CodecProfileLevel.MPEG4ProfileSimpleScalable, CodecProfileLevel.MPEG4Level1);
+        case 0x12:
+          return Pair.create(
+              CodecProfileLevel.MPEG4ProfileSimpleScalable, CodecProfileLevel.MPEG4Level2);
+        case 0x21:
+          return Pair.create(CodecProfileLevel.MPEG4ProfileCore, CodecProfileLevel.MPEG4Level1);
+        case 0x22:
+          return Pair.create(CodecProfileLevel.MPEG4ProfileCore, CodecProfileLevel.MPEG4Level2);
+        case 0x32:
+          return Pair.create(CodecProfileLevel.MPEG4ProfileMain, CodecProfileLevel.MPEG4Level2);
+        case 0x33:
+          return Pair.create(CodecProfileLevel.MPEG4ProfileMain, CodecProfileLevel.MPEG4Level3);
+        case 0x34:
+          return Pair.create(CodecProfileLevel.MPEG4ProfileMain, CodecProfileLevel.MPEG4Level4);
+        case 0x51:
+          return Pair.create(
+              CodecProfileLevel.MPEG4ProfileScalableTexture, CodecProfileLevel.MPEG4Level1);
+        case 0x61:
+          return Pair.create(
+              CodecProfileLevel.MPEG4ProfileSimpleFace, CodecProfileLevel.MPEG4Level1);
+        case 0x62:
+          return Pair.create(
+              CodecProfileLevel.MPEG4ProfileSimpleFace, CodecProfileLevel.MPEG4Level2);
+        case 0x63:
+          return Pair.create(
+              CodecProfileLevel.MPEG4ProfileSimpleFBA, CodecProfileLevel.MPEG4Level1);
+        case 0x64:
+          return Pair.create(
+              CodecProfileLevel.MPEG4ProfileSimpleFBA, CodecProfileLevel.MPEG4Level2);
+        case 0x71:
+          return Pair.create(
+              CodecProfileLevel.MPEG4ProfileBasicAnimated, CodecProfileLevel.MPEG4Level1);
+        case 0x72:
+          return Pair.create(
+              CodecProfileLevel.MPEG4ProfileBasicAnimated, CodecProfileLevel.MPEG4Level2);
+        case 0x81:
+          return Pair.create(CodecProfileLevel.MPEG4ProfileHybrid, CodecProfileLevel.MPEG4Level1);
+        case 0x82:
+          return Pair.create(CodecProfileLevel.MPEG4ProfileHybrid, CodecProfileLevel.MPEG4Level2);
+        case 0x91:
+          return Pair.create(
+              CodecProfileLevel.MPEG4ProfileAdvancedRealTime, CodecProfileLevel.MPEG4Level1);
+        case 0x92:
+          return Pair.create(
+              CodecProfileLevel.MPEG4ProfileAdvancedRealTime, CodecProfileLevel.MPEG4Level2);
+        case 0x93:
+          return Pair.create(
+              CodecProfileLevel.MPEG4ProfileAdvancedRealTime, CodecProfileLevel.MPEG4Level3);
+        case 0x94:
+          return Pair.create(
+              CodecProfileLevel.MPEG4ProfileAdvancedRealTime, CodecProfileLevel.MPEG4Level4);
+        case 0xA1:
+          return Pair.create(
+              CodecProfileLevel.MPEG4ProfileCoreScalable, CodecProfileLevel.MPEG4Level1);
+        case 0xA2:
+          return Pair.create(
+              CodecProfileLevel.MPEG4ProfileCoreScalable, CodecProfileLevel.MPEG4Level2);
+        case 0xA3:
+          return Pair.create(
+              CodecProfileLevel.MPEG4ProfileCoreScalable, CodecProfileLevel.MPEG4Level3);
+        case 0xB1:
+          return Pair.create(
+              CodecProfileLevel.MPEG4ProfileAdvancedCoding, CodecProfileLevel.MPEG4Level1);
+        case 0xB2:
+          return Pair.create(
+              CodecProfileLevel.MPEG4ProfileAdvancedCoding, CodecProfileLevel.MPEG4Level2);
+        case 0xB3:
+          return Pair.create(
+              CodecProfileLevel.MPEG4ProfileAdvancedCoding, CodecProfileLevel.MPEG4Level3);
+        case 0xB4:
+          return Pair.create(
+              CodecProfileLevel.MPEG4ProfileAdvancedCoding, CodecProfileLevel.MPEG4Level4);
+        case 0xC1:
+          return Pair.create(
+              CodecProfileLevel.MPEG4ProfileAdvancedCore, CodecProfileLevel.MPEG4Level1);
+        case 0xC2:
+          return Pair.create(
+              CodecProfileLevel.MPEG4ProfileAdvancedCore, CodecProfileLevel.MPEG4Level2);
+        case 0xD1:
+          return Pair.create(
+              CodecProfileLevel.MPEG4ProfileAdvancedScalable, CodecProfileLevel.MPEG4Level1);
+        case 0xD2:
+          return Pair.create(
+              CodecProfileLevel.MPEG4ProfileAdvancedScalable, CodecProfileLevel.MPEG4Level2);
+        case 0xD3:
+          return Pair.create(
+              CodecProfileLevel.MPEG4ProfileAdvancedScalable, CodecProfileLevel.MPEG4Level3);
+        case 0xF0:
+          return Pair.create(
+              CodecProfileLevel.MPEG4ProfileAdvancedSimple, CodecProfileLevel.MPEG4Level0);
+        case 0xF1:
+          return Pair.create(
+              CodecProfileLevel.MPEG4ProfileAdvancedSimple, CodecProfileLevel.MPEG4Level1);
+        case 0xF2:
+          return Pair.create(
+              CodecProfileLevel.MPEG4ProfileAdvancedSimple, CodecProfileLevel.MPEG4Level2);
+        case 0xF3:
+          return Pair.create(
+              CodecProfileLevel.MPEG4ProfileAdvancedSimple, CodecProfileLevel.MPEG4Level3);
+        case 0xF4:
+          return Pair.create(
+              CodecProfileLevel.MPEG4ProfileAdvancedSimple, CodecProfileLevel.MPEG4Level4);
+        case 0xF5:
+          return Pair.create(
+              CodecProfileLevel.MPEG4ProfileAdvancedSimple, CodecProfileLevel.MPEG4Level5);
+        case 0xF7:
+          return Pair.create(
+              CodecProfileLevel.MPEG4ProfileAdvancedSimple, CodecProfileLevel.MPEG4Level3b);
+        default:
+          return null;
+      }
+    }
+
+    private static boolean isMpeghFormat(Format format) {
+      return Objects.equals(format.sampleMimeType, MimeTypes.AUDIO_MPEGH_MHA1)
+          || Objects.equals(format.sampleMimeType, MimeTypes.AUDIO_MPEGH_MHM1);
+    }
+
+    private static Format stripMpeghNonCsdInitializationData(Format format) {
+      if (!isMpeghFormat(format) || format.initializationData.isEmpty()) {
+        return format;
+      }
+      // Keep non-empty mpegh3daConfig (index 0) as csd-0; compatible sets (index 1) aren't CSD.
+      byte[] mpeghConfig = format.initializationData.get(0);
+      if (format.initializationData.size() == 1 && mpeghConfig.length > 0) {
+        return format;
+      }
+      return format
+          .buildUpon()
+          .setInitializationData(
+              mpeghConfig.length > 0 ? ImmutableList.of(mpeghConfig) : ImmutableList.of())
+          .build();
+    }
+
+    @SuppressWarnings("InlinedApi") // For MediaFormat.KEY_MPEGH_*
+    private static void maybePopulateMpeghKeys(Format format, MediaFormat mediaFormatResult) {
+      if (!isMpeghFormat(format)) {
+        return;
+      }
+      int profileLevelIndication = parseMpeghProfileLevelFromCodecs(format.codecs);
+      MediaFormatUtil.maybeSetInteger(
+          mediaFormatResult,
+          MediaFormat.KEY_MPEGH_PROFILE_LEVEL_INDICATION,
+          profileLevelIndication);
+      if (format.initializationData.size() > 1) {
+        byte[] compatibleSets = format.initializationData.get(1);
+        if (compatibleSets.length > 0) {
+          mediaFormatResult.setByteBuffer(
+              MediaFormat.KEY_MPEGH_COMPATIBLE_SETS, ByteBuffer.wrap(compatibleSets));
+        }
+      }
+      if (format.initializationData.isEmpty()) {
+        return;
+      }
+      ParsableBitArray bitArray = new ParsableBitArray(format.initializationData.get(0));
+      // See ISO/IEC 23008-3, Table 15 (mpegh3daConfig) and Table 18 (SpeakerConfig3d).
+      if (bitArray.bitsLeft() < 13) {
+        return;
+      }
+      int configProfileLevelIndication = bitArray.readBits(8);
+      int samplingFrequencyIndex = bitArray.readBits(5);
+      int remainingHeaderBits = (samplingFrequencyIndex == 0x1F ? 24 : 0) + 5;
+      if (bitArray.bitsLeft() < remainingHeaderBits + 2) {
+        return;
+      }
+      // Skip usacSamplingFrequency (if present), coreSbrFrameLengthIndex (3), cfg_reserved (1),
+      // and receiverDelayCompensation (1).
+      bitArray.skipBits(remainingHeaderBits);
+      int speakerLayoutType = bitArray.readBits(2);
+      // Ignore truncated configs rather than emitting partial keys.
+      if (speakerLayoutType == 0 && bitArray.bitsLeft() < 6) {
+        return;
+      }
+      if (profileLevelIndication == Format.NO_VALUE) {
+        mediaFormatResult.setInteger(
+            MediaFormat.KEY_MPEGH_PROFILE_LEVEL_INDICATION, configProfileLevelIndication);
+      }
+      // Only CICP layouts (speakerLayoutType == 0) carry the layout index in mpegh3daConfig
+      // (unlike platform MediaExtractor, which reads mhaC's referenceChannelLayout byte directly).
+      if (speakerLayoutType == 0) {
+        mediaFormatResult.setInteger(
+            MediaFormat.KEY_MPEGH_REFERENCE_CHANNEL_LAYOUT, bitArray.readBits(6));
+      }
+    }
+
+    private static int parseMpeghProfileLevelFromCodecs(@Nullable String codecs) {
+      // Expected format: "mha1.XX" or "mhm1.XX" (two hex digits for profile-level indication).
+      if (codecs == null
+          || codecs.length() != 7
+          || (!codecs.startsWith("mha1.") && !codecs.startsWith("mhm1."))) {
+        return Format.NO_VALUE;
+      }
+      int highNibble = Character.digit(codecs.charAt(5), /* radix= */ 16);
+      int lowNibble = Character.digit(codecs.charAt(6), /* radix= */ 16);
+      if (highNibble < 0 || lowNibble < 0) {
+        return Format.NO_VALUE;
+      }
+      return (highNibble << 4) | lowNibble;
+    }
+
+    /**
+     * Returns the constrained AVC profile if signaled by the constraint flags in {@code codecs}, or
+     * {@code profile} otherwise.
+     */
+    @RequiresApi(27)
+    private static int getConstrainedAvcProfile(String codecs, int profile) {
+      Matcher matcher = AVC_CODECS_PATTERN.matcher(codecs);
+      if (!matcher.matches()) {
+        return profile;
+      }
+      int constraintFlags = Integer.parseInt(checkNotNull(matcher.group(1)), 16);
+      // Constrained Baseline sets constraint_set1_flag, and Constrained High sets
+      // constraint_set4_flag and constraint_set5_flag.
+      if (profile == CodecProfileLevel.AVCProfileBaseline && (constraintFlags & 0x40) != 0) {
+        return CodecProfileLevel.AVCProfileConstrainedBaseline;
+      }
+      if (profile == CodecProfileLevel.AVCProfileHigh && (constraintFlags & 0x0C) == 0x0C) {
+        return CodecProfileLevel.AVCProfileConstrainedHigh;
+      }
+      return profile;
     }
 
     private Format getFormat(

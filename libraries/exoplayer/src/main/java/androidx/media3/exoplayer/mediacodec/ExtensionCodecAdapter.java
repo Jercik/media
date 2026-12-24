@@ -16,6 +16,7 @@
 package androidx.media3.exoplayer.mediacodec;
 
 import static androidx.annotation.RestrictTo.Scope.LIBRARY_GROUP;
+import static androidx.annotation.VisibleForTesting.PACKAGE_PRIVATE;
 import static com.google.common.base.Preconditions.checkNotNull;
 import static com.google.common.base.Preconditions.checkState;
 import static com.google.common.util.concurrent.MoreExecutors.directExecutor;
@@ -30,6 +31,7 @@ import androidx.annotation.CallSuper;
 import androidx.annotation.GuardedBy;
 import androidx.annotation.RequiresApi;
 import androidx.annotation.RestrictTo;
+import androidx.annotation.VisibleForTesting;
 import androidx.media3.common.C;
 import androidx.media3.common.Format;
 import androidx.media3.common.MimeTypes;
@@ -95,6 +97,12 @@ public abstract class ExtensionCodecAdapter implements MediaCodecAdapter {
 
   @GuardedBy("lock")
   private int skippedOutputBufferCount;
+
+  @GuardedBy("lock")
+  private int queuedNonEosInputCount;
+
+  @GuardedBy("lock")
+  private int dequeuedOrSkippedNonEosOutputCount;
 
   @GuardedBy("lock")
   private long outputStartTimeUs;
@@ -257,11 +265,13 @@ public abstract class ExtensionCodecAdapter implements MediaCodecAdapter {
       if ((flags & MediaCodec.BUFFER_FLAG_KEY_FRAME) != 0) {
         dequeuedInputBuffer.addFlag(C.BUFFER_FLAG_KEY_FRAME);
       }
-      if ((flags & MediaCodec.BUFFER_FLAG_END_OF_STREAM) == 0
-          && dequeuedInputBuffer.format != null
-          && !dequeuedInputBuffer.format.equals(lastQueuedInputFormat)) {
-        formatQueue.add(presentationTimeUs, dequeuedInputBuffer.format);
-        lastQueuedInputFormat = dequeuedInputBuffer.format;
+      if ((flags & MediaCodec.BUFFER_FLAG_END_OF_STREAM) == 0) {
+        queuedNonEosInputCount++;
+        if (dequeuedInputBuffer.format != null
+            && !dequeuedInputBuffer.format.equals(lastQueuedInputFormat)) {
+          formatQueue.add(presentationTimeUs, dequeuedInputBuffer.format);
+          lastQueuedInputFormat = dequeuedInputBuffer.format;
+        }
       }
       this.dequeuedInputBuffer = null;
       try {
@@ -309,6 +319,8 @@ public abstract class ExtensionCodecAdapter implements MediaCodecAdapter {
       hasReturnedDequeuedOutputBufferIndex = false;
       hasReturnedEndOfStreamOutputBufferIndex = false;
       skippedOutputBufferCount = 0;
+      queuedNonEosInputCount = 0;
+      dequeuedOrSkippedNonEosOutputCount = 0;
       outputStartTimeUs = C.TIME_UNSET;
       try {
         if (decoder != null) {
@@ -345,6 +357,8 @@ public abstract class ExtensionCodecAdapter implements MediaCodecAdapter {
         hasReturnedEndOfStreamOutputBufferIndex = false;
         hasSentOutputFormatChanged = false;
         skippedOutputBufferCount = 0;
+        queuedNonEosInputCount = 0;
+        dequeuedOrSkippedNonEosOutputCount = 0;
         outputStartTimeUs = C.TIME_UNSET;
         onBufferAvailableListener = null;
         decoderToRelease = decoder;
@@ -507,6 +521,24 @@ public abstract class ExtensionCodecAdapter implements MediaCodecAdapter {
   }
 
   /**
+   * Called when the active output stream offset changes.
+   *
+   * <p>This tracks output stream transitions (codec initialization, position reset, or when the
+   * active output stream advances). If a codec is reused across streams without a flush, this is
+   * invoked when the previous stream's output finishes draining rather than when the next stream's
+   * input buffers are queued; implementations that require the offset at {@code decode()} time must
+   * require a flush or reinitialization on stream change.
+   *
+   * <p>The default implementation is a no-op.
+   *
+   * @param outputStreamOffsetUs The output stream offset, in microseconds, or {@link C#TIME_UNSET}
+   *     if unset.
+   */
+  protected void onOutputStreamOffsetUsChanged(long outputStreamOffsetUs) {
+    // No-op.
+  }
+
+  /**
    * Returns the number of output buffers skipped since the last call to this method, and resets the
    * count to zero.
    */
@@ -515,7 +547,11 @@ public abstract class ExtensionCodecAdapter implements MediaCodecAdapter {
       int count = skippedOutputBufferCount;
       skippedOutputBufferCount = 0;
       if (decoder != null) {
-        count += decoder.getAndResetSkippedOutputBufferCount();
+        int decoderSkippedCount = decoder.getAndResetSkippedOutputBufferCount();
+        // Decoder.getAndResetSkippedOutputBufferCount() clears skippedOutputBufferCount on queued
+        // output buffers before dequeueNextOutputBuffer() sees them, so fold it in here.
+        dequeuedOrSkippedNonEosOutputCount += decoderSkippedCount;
+        count += decoderSkippedCount;
       }
       return count;
     }
@@ -554,7 +590,6 @@ public abstract class ExtensionCodecAdapter implements MediaCodecAdapter {
    * @param renderTimeStampNs The wallclock time at which the buffer should be rendered, in
    *     nanoseconds, or {@link C#TIME_UNSET} if unset.
    */
-  @SuppressWarnings("ApiWithNumericTimeUnit")
   /* package */ void renderOutputBuffer(DecoderOutputBuffer outputBuffer, long renderTimeStampNs) {
     renderOutputBuffer(outputBuffer);
   }
@@ -605,7 +640,8 @@ public abstract class ExtensionCodecAdapter implements MediaCodecAdapter {
    * @return The currently dequeued {@link DecoderInputBuffer}.
    * @throws IllegalStateException If no input buffer is currently dequeued.
    */
-  /* package */ final DecoderInputBuffer getDequeuedInputBuffer() {
+  @VisibleForTesting(otherwise = PACKAGE_PRIVATE)
+  public final DecoderInputBuffer getDequeuedInputBuffer() {
     synchronized (lock) {
       checkState(dequeuedInputBuffer != null);
       return dequeuedInputBuffer;
@@ -632,6 +668,38 @@ public abstract class ExtensionCodecAdapter implements MediaCodecAdapter {
       if (decoder != null) {
         decoder.setOutputStartTimeUs(outputStartTimeUs);
       }
+    }
+  }
+
+  /**
+   * Sets the output stream offset, in microseconds, for the current stream.
+   *
+   * @param outputStreamOffsetUs The output stream offset, in microseconds, or {@link C#TIME_UNSET}
+   *     if unset.
+   */
+  /* package */ final void setOutputStreamOffsetUs(long outputStreamOffsetUs) {
+    onOutputStreamOffsetUsChanged(outputStreamOffsetUs);
+  }
+
+  /**
+   * Returns the number of non-EOS input buffers queued since initialization or the last flush.
+   *
+   * <p>Used together with {@link #getDequeuedOrSkippedNonEosOutputCount()} for stream-transition
+   * gating under a 1:1 non-EOS input-to-output assumption.
+   */
+  /* package */ final int getQueuedNonEosInputCount() {
+    synchronized (lock) {
+      return queuedNonEosInputCount;
+    }
+  }
+
+  /**
+   * Returns the number of non-EOS output buffers dequeued or skipped since initialization or the
+   * last flush.
+   */
+  /* package */ final int getDequeuedOrSkippedNonEosOutputCount() {
+    synchronized (lock) {
+      return dequeuedOrSkippedNonEosOutputCount;
     }
   }
 
@@ -669,6 +737,10 @@ public abstract class ExtensionCodecAdapter implements MediaCodecAdapter {
         // Dav1dDecoder) are accumulated on the decoder thread and attached to the next
         // non-skipped (or end-of-stream) output buffer.
         skippedOutputBufferCount += outputBuffer.skippedOutputBufferCount;
+        dequeuedOrSkippedNonEosOutputCount += outputBuffer.skippedOutputBufferCount;
+        if (!outputBuffer.isEndOfStream()) {
+          dequeuedOrSkippedNonEosOutputCount++;
+        }
         outputBuffer.skippedOutputBufferCount = 0;
         if (!shouldSkipOutputBuffer(outputBuffer)) {
           return outputBuffer;

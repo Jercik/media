@@ -81,8 +81,13 @@ public interface AudioSink {
   interface Listener {
 
     /**
-     * Called when the audio sink handles a buffer whose timestamp is discontinuous with the last
-     * buffer handled since it was reset.
+     * Called when the audio sink's playout reaches a buffer whose timestamp is discontinuous with
+     * the previous buffer handled since it was flushed or reset.
+     *
+     * <p>Implementations must call this callback synchronously (for example, during {@link
+     * #getCurrentPositionUs(boolean)}) before {@link #getCurrentPositionUs(boolean)} first returns
+     * a position at or after the discontinuous buffer, and not while {@link
+     * #getCurrentPositionUs(boolean)} is still returning positions from earlier buffers.
      */
     void onPositionDiscontinuity();
 
@@ -471,6 +476,25 @@ public interface AudioSink {
     /** The input {@link Format} of the sink when the error occurs. */
     public final Format format;
 
+    /** Whether the sink was initializing for offload playback when the error occurred. */
+    public final boolean isOffload;
+
+    /**
+     * @deprecated Use {@link #InitializationException(String, int, Format, boolean, boolean,
+     *     Throwable)} instead. This constructor defaults {@link #isOffload} to {@code false}, so
+     *     custom offload-capable sinks must use the replacement and pass {@code true} for offload
+     *     failures to keep {@link PlaybackException#ERROR_CODE_AUDIO_TRACK_OFFLOAD_INIT_FAILED}.
+     */
+    @Deprecated
+    public InitializationException(
+        String message,
+        int audioTrackState,
+        Format format,
+        boolean isRecoverable,
+        @Nullable Throwable cause) {
+      this(message, audioTrackState, format, isRecoverable, /* isOffload= */ false, cause);
+    }
+
     /**
      * Creates a new instance.
      *
@@ -478,6 +502,8 @@ public interface AudioSink {
      * @param audioTrackState The underlying {@link AudioTrack}'s state.
      * @param format The input format of the sink when the error occurs.
      * @param isRecoverable Whether the exception can be recovered by recreating the sink.
+     * @param isOffload Whether the sink was initializing for offload playback when the error
+     *     occurred.
      * @param cause The {@link Throwable cause} of this exception.
      */
     public InitializationException(
@@ -485,11 +511,42 @@ public interface AudioSink {
         int audioTrackState,
         Format format,
         boolean isRecoverable,
+        boolean isOffload,
         @Nullable Throwable cause) {
       super(message, cause);
       this.audioTrackState = audioTrackState;
       this.isRecoverable = isRecoverable;
       this.format = format;
+      this.isOffload = isOffload;
+    }
+
+    /**
+     * @deprecated Use {@link #InitializationException(int, int, int, int, int, Format, boolean,
+     *     boolean, Exception)} instead. This constructor defaults {@link #isOffload} to {@code
+     *     false}, so custom offload-capable sinks must use the replacement and pass {@code true}
+     *     for offload failures to keep {@link
+     *     PlaybackException#ERROR_CODE_AUDIO_TRACK_OFFLOAD_INIT_FAILED}.
+     */
+    @Deprecated
+    public InitializationException(
+        int audioTrackState,
+        int sampleRate,
+        int channelConfig,
+        int encoding,
+        int bufferSize,
+        Format format,
+        boolean isRecoverable,
+        @Nullable Exception audioTrackException) {
+      this(
+          audioTrackState,
+          sampleRate,
+          channelConfig,
+          encoding,
+          bufferSize,
+          format,
+          isRecoverable,
+          /* isOffload= */ false,
+          audioTrackException);
     }
 
     /**
@@ -502,6 +559,8 @@ public interface AudioSink {
      * @param bufferSize The requested buffer size in bytes.
      * @param format The input format of the sink when the error occurs.
      * @param isRecoverable Whether the exception can be recovered by recreating the sink.
+     * @param isOffload Whether the sink was initializing for offload playback when the error
+     *     occurred.
      * @param audioTrackException Exception thrown during the creation of the {@link AudioTrack}.
      */
     public InitializationException(
@@ -512,6 +571,7 @@ public interface AudioSink {
         int bufferSize,
         Format format,
         boolean isRecoverable,
+        boolean isOffload,
         @Nullable Exception audioTrackException) {
       this(
           "AudioTrack init failed "
@@ -532,6 +592,7 @@ public interface AudioSink {
           audioTrackState,
           format,
           isRecoverable,
+          isOffload,
           audioTrackException);
     }
   }
@@ -553,18 +614,34 @@ public interface AudioSink {
     /** The input {@link Format} of the sink when the error occurs. */
     public final Format format;
 
+    /** Whether the sink was in offload playback when the error occurred. */
+    public final boolean isOffload;
+
+    /**
+     * @deprecated Use {@link #WriteException(int, Format, boolean, boolean)} instead. This
+     *     constructor defaults {@link #isOffload} to {@code false}, so custom offload-capable sinks
+     *     must use the replacement and pass {@code true} for offload failures to keep {@link
+     *     PlaybackException#ERROR_CODE_AUDIO_TRACK_OFFLOAD_WRITE_FAILED}.
+     */
+    @Deprecated
+    public WriteException(int errorCode, Format format, boolean isRecoverable) {
+      this(errorCode, format, isRecoverable, /* isOffload= */ false);
+    }
+
     /**
      * Creates an instance.
      *
      * @param errorCode The error value returned from the sink implementation.
      * @param format The input format of the sink when the error occurs.
      * @param isRecoverable Whether the exception can be recovered by recreating the sink.
+     * @param isOffload Whether the sink was in offload playback when the error occurred.
      */
-    public WriteException(int errorCode, Format format, boolean isRecoverable) {
+    public WriteException(int errorCode, Format format, boolean isRecoverable, boolean isOffload) {
       super("AudioTrack write failed: " + errorCode);
       this.isRecoverable = isRecoverable;
       this.errorCode = errorCode;
       this.format = format;
+      this.isOffload = isOffload;
     }
   }
 
@@ -628,15 +705,18 @@ public interface AudioSink {
 
   /**
    * Audio offload mode configuration. One of {@link #OFFLOAD_MODE_DISABLED}, {@link
-   * #OFFLOAD_MODE_ENABLED_GAPLESS_REQUIRED} or {@link #OFFLOAD_MODE_ENABLED_GAPLESS_NOT_REQUIRED}.
+   * #OFFLOAD_MODE_ENCODED_OFFLOAD_ENABLED_GAPLESS_REQUIRED}, {@link
+   * #OFFLOAD_MODE_ENCODED_OFFLOAD_ENABLED_GAPLESS_NOT_REQUIRED}, or {@link
+   * #OFFLOAD_MODE_PCM_OFFLOAD_ENABLED}.
    */
   @Documented
   @Retention(RetentionPolicy.SOURCE)
   @Target(TYPE_USE)
   @IntDef({
     OFFLOAD_MODE_DISABLED,
-    OFFLOAD_MODE_ENABLED_GAPLESS_REQUIRED,
-    OFFLOAD_MODE_ENABLED_GAPLESS_NOT_REQUIRED
+    OFFLOAD_MODE_ENCODED_OFFLOAD_ENABLED_GAPLESS_REQUIRED,
+    OFFLOAD_MODE_ENCODED_OFFLOAD_ENABLED_GAPLESS_NOT_REQUIRED,
+    OFFLOAD_MODE_PCM_OFFLOAD_ENABLED
   })
   @interface OffloadMode {}
 
@@ -644,22 +724,38 @@ public interface AudioSink {
   int OFFLOAD_MODE_DISABLED = 0;
 
   /**
-   * The audio sink will prefer offload playback except in the case where both the track is gapless
-   * and the device does not support gapless offload playback.
+   * The audio sink will prefer encoded offload playback except in the case where both the track is
+   * gapless and the device does not support gapless offload playback.
    *
    * <p>Use this option to prioritize uninterrupted playback of consecutive audio tracks over power
    * savings.
    */
-  int OFFLOAD_MODE_ENABLED_GAPLESS_REQUIRED = 1;
+  int OFFLOAD_MODE_ENCODED_OFFLOAD_ENABLED_GAPLESS_REQUIRED = 1;
 
   /**
-   * The audio sink will prefer offload playback even if this might result in silence gaps between
-   * tracks.
+   * @deprecated Use {@link #OFFLOAD_MODE_ENCODED_OFFLOAD_ENABLED_GAPLESS_REQUIRED} instead.
+   */
+  @Deprecated
+  int OFFLOAD_MODE_ENABLED_GAPLESS_REQUIRED = OFFLOAD_MODE_ENCODED_OFFLOAD_ENABLED_GAPLESS_REQUIRED;
+
+  /**
+   * The audio sink will prefer encoded offload playback even if this might result in silence gaps
+   * between tracks.
    *
    * <p>Use this option to prioritize battery saving at the cost of a possible non seamless
    * transitions between tracks of the same album.
    */
-  int OFFLOAD_MODE_ENABLED_GAPLESS_NOT_REQUIRED = 2;
+  int OFFLOAD_MODE_ENCODED_OFFLOAD_ENABLED_GAPLESS_NOT_REQUIRED = 2;
+
+  /**
+   * @deprecated Use {@link #OFFLOAD_MODE_ENCODED_OFFLOAD_ENABLED_GAPLESS_NOT_REQUIRED} instead.
+   */
+  @Deprecated
+  int OFFLOAD_MODE_ENABLED_GAPLESS_NOT_REQUIRED =
+      OFFLOAD_MODE_ENCODED_OFFLOAD_ENABLED_GAPLESS_NOT_REQUIRED;
+
+  /** The audio sink will prefer PCM offload playback. */
+  int OFFLOAD_MODE_PCM_OFFLOAD_ENABLED = 3;
 
   /**
    * Sets the listener for sink events, which should be the audio renderer.
@@ -713,6 +809,9 @@ public interface AudioSink {
    * Returns the playback position in the stream starting at zero, in microseconds, or {@link
    * #CURRENT_POSITION_NOT_SET} if it is not yet available.
    *
+   * <p>If playout has reached a buffer with a timestamp discontinuity, this method may
+   * synchronously call {@link Listener#onPositionDiscontinuity()} before returning.
+   *
    * @param sourceEnded Specify {@code true} if no more input buffers will be provided.
    * @return The playback position relative to the start of playback, in microseconds.
    */
@@ -757,8 +856,9 @@ public interface AudioSink {
   /**
    * Attempts to process data from a {@link ByteBuffer}, starting from its current position and
    * ending at its limit (exclusive). The position of the {@link ByteBuffer} is advanced by the
-   * number of bytes that were handled. {@link Listener#onPositionDiscontinuity()} will be called if
-   * {@code presentationTimeUs} is discontinuous with the last buffer handled since the last reset.
+   * number of bytes that were handled. {@link Listener#onPositionDiscontinuity()} will be called
+   * when playout reaches the buffer if {@code presentationTimeUs} is discontinuous with the last
+   * buffer handled since the last flush or reset.
    *
    * <p>Returns whether the data was handled in full. If the data was not handled in full then the
    * same {@link ByteBuffer} must be provided to subsequent calls until it has been fully consumed,
@@ -921,6 +1021,19 @@ public interface AudioSink {
   /** Sets the {@link AudioOutputProvider} to use as the output path. */
   default void setAudioOutputProvider(AudioOutputProvider audioOutputProvider) {
     throw new UnsupportedOperationException("AudioSink doesn't support setAudioOutputProvider");
+  }
+
+  /**
+   * Returns whether this sink outputs audible local audio (for example, to a platform {@link
+   * AudioTrack} or another local device audio output), rather than consuming audio data without
+   * playing it out locally (for example, for transcoding, mixing, remote streaming, or testing).
+   *
+   * <p>The default implementation returns {@code false}. The return value is expected to remain
+   * constant unless the underlying output changes (for example, via {@link
+   * #setAudioOutputProvider(AudioOutputProvider)}).
+   */
+  default boolean hasAudibleOutput() {
+    return false;
   }
 
   /**

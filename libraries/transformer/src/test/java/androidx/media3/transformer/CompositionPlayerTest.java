@@ -59,6 +59,7 @@ import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.collect.Iterables.getLast;
 import static com.google.common.truth.Truth.assertThat;
 import static com.google.common.truth.Truth.assertWithMessage;
+import static com.google.common.util.concurrent.MoreExecutors.newDirectExecutorService;
 import static org.junit.Assert.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.argThat;
@@ -77,6 +78,8 @@ import android.os.HandlerThread;
 import android.os.Looper;
 import android.util.Rational;
 import android.view.Surface;
+import android.view.SurfaceHolder;
+import android.view.SurfaceView;
 import android.view.TextureView;
 import androidx.media3.common.C;
 import androidx.media3.common.Flags;
@@ -95,17 +98,20 @@ import androidx.media3.common.util.Clock;
 import androidx.media3.common.util.ConditionVariable;
 import androidx.media3.common.util.HandlerWrapper;
 import androidx.media3.common.util.Log;
+import androidx.media3.common.util.Size;
 import androidx.media3.common.video.AsyncFrame;
 import androidx.media3.common.video.DefaultImagePlanesFrame;
 import androidx.media3.common.video.Frame;
 import androidx.media3.common.video.FrameProcessor;
 import androidx.media3.common.video.FrameWriter;
 import androidx.media3.common.video.HardwareBufferFrame;
+import androidx.media3.common.video.SurfaceHolderFrameWriter;
 import androidx.media3.common.video.SyncFenceWrapper;
 import androidx.media3.effect.AlphaScale;
 import androidx.media3.effect.ColorConversion;
 import androidx.media3.effect.DebugTraceUtil;
 import androidx.media3.effect.DefaultGlFrameProcessor;
+import androidx.media3.effect.MultipleInputVideoGraph;
 import androidx.media3.effect.SpeedChangeEffect;
 import androidx.media3.effect.TimestampAdjustment;
 import androidx.media3.exoplayer.DefaultLoadControl;
@@ -137,7 +143,9 @@ import java.nio.ByteBuffer;
 import java.util.List;
 import java.util.Objects;
 import java.util.concurrent.Executor;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
@@ -468,9 +476,13 @@ public class CompositionPlayerTest {
   }
 
   @After
-  public void tearDown() {
+  public void tearDown() throws InterruptedException {
     if (player != null) {
+      @Nullable Looper playbackLooper = player.getPlaybackLooper();
       player.release();
+      if (playbackLooper != null) {
+        playbackLooper.getThread().join(TEST_TIMEOUT_MS);
+      }
     }
   }
 
@@ -481,6 +493,38 @@ public class CompositionPlayerTest {
     player = builder.build();
 
     assertThrows(IllegalStateException.class, builder::build);
+  }
+
+  @Test
+  public void builder_setVideoGraphFactoryAfterFrameProcessorFactory_throws() {
+    CompositionPlayer.Builder builder =
+        new CompositionPlayer.Builder(getApplicationContext())
+            .setFrameProcessorFactory(frameProcessorFactory);
+    MultipleInputVideoGraph.Factory videoGraphFactory = new MultipleInputVideoGraph.Factory();
+
+    assertThrows(
+        IllegalStateException.class, () -> builder.setVideoGraphFactory(videoGraphFactory));
+  }
+
+  @Test
+  public void builder_setGlThreadExecutorServiceAfterFrameProcessorFactory_throws() {
+    CompositionPlayer.Builder builder =
+        new CompositionPlayer.Builder(getApplicationContext())
+            .setFrameProcessorFactory(frameProcessorFactory);
+    ExecutorService glExecutorService = newDirectExecutorService();
+
+    assertThrows(
+        IllegalStateException.class, () -> builder.setGlThreadExecutorService(glExecutorService));
+  }
+
+  @Test
+  public void builder_setFrameProcessorFactoryAfterGlThreadExecutorService_throws() {
+    CompositionPlayer.Builder builder =
+        new CompositionPlayer.Builder(getApplicationContext())
+            .setGlThreadExecutorService(newDirectExecutorService());
+
+    assertThrows(
+        IllegalStateException.class, () -> builder.setFrameProcessorFactory(frameProcessorFactory));
   }
 
   @Test
@@ -591,9 +635,8 @@ public class CompositionPlayerTest {
   }
 
   @Test
-  public void
-      release_onNewlyCreatedInstanceWithFrameProcessor_releasesPlaybackThreadAndFrameProcessor()
-          throws Exception {
+  public void release_onNewlyCreatedInstanceWithFrameProcessor_doesNotCreateFrameProcessor()
+      throws Exception {
     FakeFrameProcessor.Factory fakeFrameProcessorFactory =
         new FakeFrameProcessor.Factory(/* shouldCompleteIncomingFrames= */ true);
     player = createTestHardwareBufferCompositionPlayerBuilder(fakeFrameProcessorFactory).build();
@@ -603,7 +646,43 @@ public class CompositionPlayerTest {
     playbackThread.join(TEST_TIMEOUT_MS);
 
     assertThat(playbackThread.isAlive()).isFalse();
-    assertThat(fakeFrameProcessorFactory.createdProcessor.closed.get()).isTrue();
+    assertThat(fakeFrameProcessorFactory.createdProcessor).isNull();
+  }
+
+  @Test
+  public void setComposition_calledTwice_createsFrameProcessorOnce() {
+    AtomicInteger createCount = new AtomicInteger();
+    FakeFrameProcessor.Factory delegateFactory =
+        new FakeFrameProcessor.Factory(/* shouldCompleteIncomingFrames= */ true);
+    FrameProcessor.Factory countingFactory =
+        (output, listenerExecutor, listener) -> {
+          createCount.incrementAndGet();
+          return delegateFactory.create(output, listenerExecutor, listener);
+        };
+    player = createTestHardwareBufferCompositionPlayerBuilder(countingFactory).build();
+    Composition composition = buildComposition();
+
+    player.setComposition(composition);
+    FakeFrameProcessor createdProcessor = checkNotNull(delegateFactory.createdProcessor);
+    player.setComposition(composition);
+
+    assertThat(createCount.get()).isEqualTo(1);
+    assertThat(delegateFactory.createdProcessor).isSameInstanceAs(createdProcessor);
+    assertThat(createdProcessor.closed.get()).isFalse();
+  }
+
+  @Test
+  public void release_afterSetComposition_closesFrameProcessor() throws Exception {
+    FakeFrameProcessor.Factory fakeFrameProcessorFactory =
+        new FakeFrameProcessor.Factory(/* shouldCompleteIncomingFrames= */ true);
+    player = createTestHardwareBufferCompositionPlayerBuilder(fakeFrameProcessorFactory).build();
+    player.setComposition(buildComposition());
+    Thread playbackThread = player.getPlaybackLooper().getThread();
+
+    player.release();
+    playbackThread.join(TEST_TIMEOUT_MS);
+
+    assertThat(checkNotNull(fakeFrameProcessorFactory.createdProcessor).closed.get()).isTrue();
   }
 
   @Test
@@ -777,6 +856,45 @@ public class CompositionPlayerTest {
   }
 
   @Test
+  public void setVideoSurface_withSizeAndFrameProcessor_throws() {
+    player = createTestHardwareBufferCompositionPlayerBuilder(frameProcessorFactory).build();
+    SurfaceTexture surfaceTexture = new SurfaceTexture(/* texName= */ 0);
+    Surface surface = new Surface(surfaceTexture);
+    Size videoOutputSize = new Size(/* width= */ 100, /* height= */ 100);
+
+    assertThrows(
+        UnsupportedOperationException.class,
+        () -> player.setVideoSurface(surface, videoOutputSize));
+
+    surface.release();
+    surfaceTexture.release();
+  }
+
+  @Test
+  public void clearVideoSurfaceView_frameProcessor_completesPlayback() throws Exception {
+    Composition composition =
+        new Composition.Builder(
+                EditedMediaItemSequence.withAudioAndVideoFrom(
+                    ImmutableList.of(
+                        new EditedMediaItem.Builder(MediaItem.fromUri(MP4_SIMPLE_ASSET.uri))
+                            .setDurationUs(MP4_SIMPLE_ASSET.videoDurationUs)
+                            .build())))
+            .build();
+    player = createTestHardwareBufferCompositionPlayerBuilder(frameProcessorFactory).build();
+    SurfaceView surfaceView = new SurfaceView(getApplicationContext());
+    player.setVideoSurfaceView(surfaceView);
+    player.setComposition(composition);
+    player.prepare();
+    advance(player).untilState(STATE_READY);
+
+    player.clearVideoSurfaceView(surfaceView);
+    play(player).untilState(STATE_ENDED);
+
+    assertThat(player.getPlaybackState()).isEqualTo(STATE_ENDED);
+    assertThat(player.getPlayerError()).isNull();
+  }
+
+  @Test
   public void clearVideoSurface_specifiedSurfaceNotPreviouslySet_throws() {
     player = createTestCompositionPlayer();
     SurfaceTexture surfaceTexture = new SurfaceTexture(/* texName= */ 0);
@@ -787,6 +905,78 @@ public class CompositionPlayerTest {
     player.release();
     surface.release();
     surfaceTexture.release();
+  }
+
+  @Test
+  @Config(minSdk = 35)
+  public void setComposition_surfaceControlFlag_selectsExpectedFrameWriter(
+      @TestParameter boolean useSurfaceControl) {
+    if (useSurfaceControl) {
+      Flags.enableFlag(Flags.FLAG_USE_SURFACE_CONTROL_IN_COMPOSITION_PLAYER);
+    } else {
+      Flags.disableFlag(Flags.FLAG_USE_SURFACE_CONTROL_IN_COMPOSITION_PLAYER);
+    }
+    AtomicReference<FrameWriter> frameWriterRef = new AtomicReference<>();
+    FrameProcessor.Factory capturingFactory =
+        (output, listenerExecutor, listener) -> {
+          frameWriterRef.set(output);
+          return frameProcessorFactory.create(output, listenerExecutor, listener);
+        };
+    player = createTestHardwareBufferCompositionPlayerBuilder(capturingFactory).build();
+
+    player.setComposition(buildComposition());
+
+    assertThat(frameWriterRef.get())
+        .isInstanceOf(
+            useSurfaceControl ? SurfaceViewFrameWriter.class : SurfaceHolderFrameWriter.class);
+  }
+
+  @Test
+  @Config(sdk = 34)
+  public void setComposition_surfaceControlFlagBelowApi35_usesSurfaceHolderFrameWriter() {
+    Flags.enableFlag(Flags.FLAG_USE_SURFACE_CONTROL_IN_COMPOSITION_PLAYER);
+    AtomicReference<FrameWriter> frameWriterRef = new AtomicReference<>();
+    FrameProcessor.Factory capturingFactory =
+        (output, listenerExecutor, listener) -> {
+          frameWriterRef.set(output);
+          return frameProcessorFactory.create(output, listenerExecutor, listener);
+        };
+    player = createTestHardwareBufferCompositionPlayerBuilder(capturingFactory).build();
+
+    player.setComposition(buildComposition());
+
+    assertThat(frameWriterRef.get()).isInstanceOf(SurfaceHolderFrameWriter.class);
+  }
+
+  @Test
+  @Config(minSdk = 35)
+  public void setVideoSurfaceHolder_surfaceControlFlag_throwsUnsupportedOperationException() {
+    Flags.enableFlag(Flags.FLAG_USE_SURFACE_CONTROL_IN_COMPOSITION_PLAYER);
+    player = createTestHardwareBufferCompositionPlayerBuilder(frameProcessorFactory).build();
+    SurfaceView surfaceView = new SurfaceView(getApplicationContext());
+    SurfaceHolder surfaceHolder = surfaceView.getHolder();
+
+    assertThrows(
+        UnsupportedOperationException.class, () -> player.setVideoSurfaceHolder(surfaceHolder));
+  }
+
+  @Test
+  @Config(minSdk = 35)
+  public void setVideoSurface_surfaceControlFlag_throwsUnsupportedOperationException() {
+    Flags.enableFlag(Flags.FLAG_USE_SURFACE_CONTROL_IN_COMPOSITION_PLAYER);
+    player = createTestHardwareBufferCompositionPlayerBuilder(frameProcessorFactory).build();
+    SurfaceTexture surfaceTexture = new SurfaceTexture(/* texName= */ 0);
+    Surface surface = new Surface(surfaceTexture);
+    Size videoOutputSize = new Size(/* width= */ 320, /* height= */ 240);
+
+    try {
+      assertThrows(
+          UnsupportedOperationException.class,
+          () -> player.setVideoSurface(surface, videoOutputSize));
+    } finally {
+      surface.release();
+      surfaceTexture.release();
+    }
   }
 
   @Test
@@ -1224,6 +1414,7 @@ public class CompositionPlayerTest {
     assertThrows(IllegalArgumentException.class, () -> player.setComposition(composition));
   }
 
+  @SuppressWarnings("deprecation") // Testing deprecated TimestampAdjustment
   @Test
   public void setComposition_withCompositionLevelTimestampAdjustment_throws() {
     player = createTestCompositionPlayer();
@@ -1286,6 +1477,7 @@ public class CompositionPlayerTest {
     assertThrows(IllegalArgumentException.class, () -> player.setComposition(composition));
   }
 
+  @SuppressWarnings("deprecation") // Testing deprecated TimestampAdjustment
   @Test
   public void setComposition_withNonFirstTimestampAdjustment_throws() {
     player = createTestCompositionPlayer();
@@ -1307,6 +1499,7 @@ public class CompositionPlayerTest {
     assertThrows(IllegalArgumentException.class, () -> player.setComposition(composition));
   }
 
+  @SuppressWarnings("deprecation") // Testing deprecated SpeedChangeEffect
   @Test
   public void setComposition_withSpeedChangeEffectInFirstPosition_throws() {
     player = createTestCompositionPlayer();
@@ -1565,6 +1758,61 @@ public class CompositionPlayerTest {
             ImmutableList.of(133_467L),
             ImmutableList.of(166_833L),
             ImmutableList.of(193_527L),
+            ImmutableList.of(C.TIME_UNSET))
+        .inOrder();
+  }
+
+  @Test
+  public void frameProcessor_playbackAtHalfThen2xSpeedAt30Fps_dropsFramesAfterSpeedIncrease()
+      throws PlaybackException, TimeoutException {
+    TestSpeedProvider speedProvider =
+        TestSpeedProvider.createWithStartTimes(new long[] {0, 500_000}, new float[] {0.5f, 2.0f});
+    Composition composition =
+        new Composition.Builder(
+                EditedMediaItemSequence.withAudioAndVideoFrom(
+                    ImmutableList.of(
+                        new EditedMediaItem.Builder(MediaItem.fromUri(MP4_SIMPLE_ASSET.uri))
+                            .setDurationUs(1_090_000L)
+                            .setSpeed(speedProvider)
+                            .setFrameRate(30)
+                            .build())))
+            .build();
+    player = createTestHardwareBufferCompositionPlayerBuilder(frameProcessorFactory).build();
+
+    player.setComposition(composition);
+    player.prepare();
+    player.play();
+    advance(player).untilState(STATE_ENDED);
+
+    CapturingFrameProcessor frameProcessor = frameProcessorFactory.getCreatedProcessor();
+    assertThat(frameProcessor).isNotNull();
+    // The 0.5x part is output at 15fps, so all of its frames are kept. The 2x part would be output
+    // at 60fps, so every other frame is dropped to keep it at 30fps.
+    assertThat(frameProcessor.getQueuedContentTimesUs())
+        .containsExactly(
+            ImmutableList.of(0L),
+            ImmutableList.of(66_732L),
+            ImmutableList.of(133_466L),
+            ImmutableList.of(200_200L),
+            ImmutableList.of(266_932L),
+            ImmutableList.of(333_666L),
+            ImmutableList.of(400_400L),
+            ImmutableList.of(467_132L),
+            ImmutableList.of(533_866L),
+            ImmutableList.of(600_600L),
+            ImmutableList.of(667_332L),
+            ImmutableList.of(734_066L),
+            ImmutableList.of(800_800L),
+            ImmutableList.of(867_532L),
+            ImmutableList.of(934_266L),
+            ImmutableList.of(1_000_250L),
+            ImmutableList.of(1_033_617L),
+            ImmutableList.of(1_066_983L),
+            ImmutableList.of(1_100_350L),
+            ImmutableList.of(1_133_717L),
+            ImmutableList.of(1_167_083L),
+            ImmutableList.of(1_200_450L),
+            ImmutableList.of(1_233_817L),
             ImmutableList.of(C.TIME_UNSET))
         .inOrder();
   }
@@ -3379,6 +3627,155 @@ public class CompositionPlayerTest {
   }
 
   @Test
+  public void release_withInFlightHardwareBuffer_closesFrameProcessorBeforeReleasingBuffer()
+      throws Exception {
+    AtomicReference<HardwareBufferFrame> inFlightFrame = new AtomicReference<>();
+    AtomicReference<Looper> frameProcessorCloseLooper = new AtomicReference<>();
+    AtomicBoolean frameProcessorCloseCalled = new AtomicBoolean();
+    AtomicBoolean isBufferClosedBeforeFrameProcessorClose = new AtomicBoolean();
+    AtomicBoolean isFrameReleasedBeforeFrameProcessorClose = new AtomicBoolean();
+    FrameProcessor.Factory frameProcessorFactory =
+        (output, listenerExecutor, listener) ->
+            new FrameProcessor() {
+              @Override
+              public boolean queue(List<AsyncFrame> frames) {
+                if (inFlightFrame.get() == null) {
+                  inFlightFrame.set((HardwareBufferFrame) frames.get(0).frame);
+                }
+                // Intentionally do not invoke listener.onFrameProcessed so the frame stays
+                // in-flight until release.
+                return true;
+              }
+
+              @Override
+              public void signalEndOfStream() {}
+
+              @Override
+              public void close() {
+                frameProcessorCloseCalled.set(true);
+                frameProcessorCloseLooper.set(Looper.myLooper());
+                HardwareBufferFrame frame = checkNotNull(inFlightFrame.get());
+                // Check the underlying Android HardwareBuffer directly. Its close() is posted
+                // asynchronously onto playbackLooper when SequenceFrameReader.releaseFrame() runs.
+                isBufferClosedBeforeFrameProcessorClose.set(frame.getHardwareBuffer().isClosed());
+                try {
+                  // Check the Media3 Frame wrapper synchronously. buildUpon() throws
+                  // IllegalStateException immediately once CompositionVideoPacketReleaseControl
+                  // releases the frame handle, even if the posted HardwareBuffer.close() has not
+                  // yet run on playbackLooper.
+                  Object unused = frame.buildUpon();
+                } catch (IllegalStateException e) {
+                  isFrameReleasedBeforeFrameProcessorClose.set(true);
+                }
+              }
+            };
+    player = createTestHardwareBufferCompositionPlayerBuilder(frameProcessorFactory).build();
+    player.setComposition(
+        new Composition.Builder(
+                EditedMediaItemSequence.withAudioAndVideoFrom(
+                    ImmutableList.of(
+                        new EditedMediaItem.Builder(MediaItem.fromUri(MP4_SIMPLE_ASSET.uri))
+                            .setDurationUs(MP4_SIMPLE_ASSET.videoDurationUs)
+                            .build())))
+            .build());
+    player.prepare();
+    advance(player).untilState(STATE_READY);
+
+    HardwareBufferFrame frame = checkNotNull(inFlightFrame.get());
+    HardwareBuffer hardwareBuffer = frame.getHardwareBuffer();
+    assertThat(hardwareBuffer.isClosed()).isFalse();
+
+    Looper playbackLooper = player.getPlaybackLooper();
+    Thread playbackThread = playbackLooper.getThread();
+    player.release();
+    playbackThread.join(TEST_TIMEOUT_MS);
+
+    assertThat(playbackThread.isAlive()).isFalse();
+    assertThat(frameProcessorCloseCalled.get()).isTrue();
+    assertThat(frameProcessorCloseLooper.get()).isEqualTo(playbackLooper);
+    assertThat(isBufferClosedBeforeFrameProcessorClose.get()).isFalse();
+    assertThat(isFrameReleasedBeforeFrameProcessorClose.get()).isFalse();
+    assertThat(hardwareBuffer.isClosed()).isTrue();
+  }
+
+  @Test
+  public void release_audioAndFrameProcessorThrowDuringRelease_accumulatesErrorsAndClosesBuffer()
+      throws Exception {
+    Log.Logger logger = mock(Log.Logger.class);
+    Log.setLogger(logger);
+    try {
+      AudioSink audioSink =
+          new ForwardingAudioSink(new DefaultAudioSink.Builder(getApplicationContext()).build()) {
+            @Override
+            public void release() {
+              throw new RuntimeException("AudioSink release error");
+            }
+          };
+      AtomicReference<HardwareBufferFrame> inFlightFrame = new AtomicReference<>();
+      AtomicBoolean frameProcessorCloseCalled = new AtomicBoolean();
+      FrameProcessor.Factory frameProcessorFactory =
+          (output, listenerExecutor, listener) ->
+              new FrameProcessor() {
+                @Override
+                public boolean queue(List<AsyncFrame> frames) {
+                  if (inFlightFrame.get() == null) {
+                    inFlightFrame.set((HardwareBufferFrame) frames.get(0).frame);
+                  }
+                  return true;
+                }
+
+                @Override
+                public void signalEndOfStream() {}
+
+                @Override
+                public void close() {
+                  frameProcessorCloseCalled.set(true);
+                  throw new RuntimeException("FrameProcessor close error");
+                }
+              };
+      player =
+          createTestHardwareBufferCompositionPlayerBuilder(frameProcessorFactory)
+              .setAudioSink(audioSink)
+              .build();
+      player.setComposition(
+          new Composition.Builder(
+                  EditedMediaItemSequence.withAudioAndVideoFrom(
+                      ImmutableList.of(
+                          new EditedMediaItem.Builder(MediaItem.fromUri(MP4_SIMPLE_ASSET.uri))
+                              .setDurationUs(MP4_SIMPLE_ASSET.videoDurationUs)
+                              .build())))
+              .build());
+      player.prepare();
+      advance(player).untilState(STATE_READY);
+
+      HardwareBuffer hardwareBuffer = checkNotNull(inFlightFrame.get()).getHardwareBuffer();
+      assertThat(hardwareBuffer.isClosed()).isFalse();
+
+      Thread playbackThread = player.getPlaybackLooper().getThread();
+      player.release();
+      playbackThread.join(TEST_TIMEOUT_MS);
+
+      assertThat(frameProcessorCloseCalled.get()).isTrue();
+      assertThat(hardwareBuffer.isClosed()).isTrue();
+      ArgumentCaptor<Throwable> throwableCaptor = ArgumentCaptor.forClass(Throwable.class);
+      verify(logger)
+          .e(
+              eq("CompPlayerInternal"),
+              eq("error while releasing the player"),
+              throwableCaptor.capture());
+      Throwable loggedThrowable = throwableCaptor.getValue();
+      assertThat(loggedThrowable).isInstanceOf(RuntimeException.class);
+      assertThat(loggedThrowable).hasMessageThat().contains("AudioSink release error");
+      assertThat(loggedThrowable.getSuppressed()).hasLength(1);
+      assertThat(loggedThrowable.getSuppressed()[0])
+          .hasMessageThat()
+          .contains("FrameProcessor close error");
+    } finally {
+      Log.setLogger(Log.Logger.DEFAULT);
+    }
+  }
+
+  @Test
   public void playback_withAggregationFpsLowerThanIntrinsic_downsamplesFrames() throws Exception {
     Composition composition =
         TestUtil.buildComposition(ImmutableList.of(ImmutableList.of(MP4_SIMPLE_ASSET)), FPS_10);
@@ -4325,7 +4722,7 @@ public class CompositionPlayerTest {
 
     @Override
     public void close() {
-      // close() is currently called on the application thread (TODO: b/498547782).
+      verifyThread();
       closeCalls.incrementAndGet();
     }
 

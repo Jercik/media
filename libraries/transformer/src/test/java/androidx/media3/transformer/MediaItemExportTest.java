@@ -290,6 +290,8 @@ public final class MediaItemExportTest {
       @TestParameter boolean enableClippingInMediaPeriod) throws Exception {
     if (enableClippingInMediaPeriod) {
       Flags.enableFlag(Flags.FLAG_ENABLE_CLIPPING_IN_MEDIA_PERIOD);
+    } else {
+      Flags.disableFlag(Flags.FLAG_ENABLE_CLIPPING_IN_MEDIA_PERIOD);
     }
     CapturingMuxer.Factory muxerFactory = new CapturingMuxer.Factory(/* handleAudioAsPcm= */ false);
     Clock clock = new FakeClock(/* isAutoAdvancing= */ true);
@@ -1693,8 +1695,7 @@ public final class MediaItemExportTest {
                 new EditedMediaItem.Builder(MediaItem.fromUri(outputPath)).build(),
                 Looper.myLooper(),
                 listener,
-                new CompositionSettings(
-                    Composition.HDR_MODE_KEEP_HDR, /* retainHdrFromUltraHdrImage= */ false));
+                CompositionSettings.DEFAULT);
     assetLoader.start();
     try {
       runLooperUntil(

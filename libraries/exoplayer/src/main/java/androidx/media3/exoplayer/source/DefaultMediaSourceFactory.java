@@ -98,18 +98,11 @@ import org.jspecify.annotations.Nullable;
  * <h2>Ad support for media items with ad tag URIs</h2>
  *
  * <p>To support media items with {@link MediaItem.LocalConfiguration#adsConfiguration ads
- * configuration}, {@link #setAdsLoaderProvider} and {@link #setAdViewProvider} need to be called to
- * configure the factory with the required providers.
+ * configuration}, {@link #setLocalAdInsertionComponents} needs to be called to configure the
+ * factory with the required providers.
  */
 @SuppressWarnings("deprecation") // Implement deprecated type for backwards compatibility.
 public final class DefaultMediaSourceFactory implements MediaSourceFactory {
-
-  /**
-   * @deprecated Use {@link AdsLoader.Provider} instead.
-   */
-  @UnstableApi
-  @Deprecated
-  public interface AdsLoaderProvider extends AdsLoader.Provider {}
 
   private static final String TAG = "DMediaSourceFactory";
 
@@ -218,7 +211,6 @@ public final class DefaultMediaSourceFactory implements MediaSourceFactory {
     liveMaxSpeed = C.RATE_UNSET;
     parseSubtitlesDuringExtraction = true;
     loadOnlySelectedTracks = true;
-    enableClippingInMediaPeriod = Flags.isEnabled(Flags.FLAG_ENABLE_CLIPPING_IN_MEDIA_PERIOD);
   }
 
   @CanIgnoreReturnValue
@@ -243,51 +235,8 @@ public final class DefaultMediaSourceFactory implements MediaSourceFactory {
   }
 
   /**
-   * Sets the {@link AdsLoader.Provider} that provides {@link AdsLoader} instances for media items
-   * that have {@link MediaItem.LocalConfiguration#adsConfiguration ads configurations}.
-   *
-   * <p>This will override or clear the {@link AdsLoader.Provider} set by {@link
-   * #setLocalAdInsertionComponents(AdsLoader.Provider, AdViewProvider)}.
-   *
-   * @param adsLoaderProvider A provider for {@link AdsLoader} instances.
-   * @return This factory, for convenience.
-   * @deprecated Use {@link #setLocalAdInsertionComponents(AdsLoader.Provider, AdViewProvider)}
-   *     instead.
-   */
-  @CanIgnoreReturnValue
-  @UnstableApi
-  @Deprecated
-  public DefaultMediaSourceFactory setAdsLoaderProvider(
-      AdsLoader.@Nullable Provider adsLoaderProvider) {
-    this.adsLoaderProvider = adsLoaderProvider;
-    return this;
-  }
-
-  /**
-   * Sets the {@link AdViewProvider} that provides information about views for the ad playback UI.
-   *
-   * <p>This will override or clear the {@link AdViewProvider} set by {@link
-   * #setLocalAdInsertionComponents(AdsLoader.Provider, AdViewProvider)}.
-   *
-   * @param adViewProvider A provider for information about views for the ad playback UI.
-   * @return This factory, for convenience.
-   * @deprecated Use {@link #setLocalAdInsertionComponents(AdsLoader.Provider, AdViewProvider)}
-   *     instead.
-   */
-  @CanIgnoreReturnValue
-  @UnstableApi
-  @Deprecated
-  public DefaultMediaSourceFactory setAdViewProvider(@Nullable AdViewProvider adViewProvider) {
-    this.adViewProvider = adViewProvider;
-    return this;
-  }
-
-  /**
    * Sets the components required for local ad insertion for media items that have {@link
    * MediaItem.LocalConfiguration#adsConfiguration ads configurations}
-   *
-   * <p>This will override the values set by {@link #setAdsLoaderProvider(AdsLoader.Provider)} and
-   * {@link #setAdViewProvider(AdViewProvider)}.
    *
    * @param adsLoaderProvider A provider for {@link AdsLoader} instances.
    * @param adViewProvider A provider for information about views for the ad playback UI.
@@ -304,9 +253,6 @@ public final class DefaultMediaSourceFactory implements MediaSourceFactory {
   /**
    * Clear any values set via {@link #setLocalAdInsertionComponents(AdsLoader.Provider,
    * AdViewProvider)}.
-   *
-   * <p>This will also clear any values set by {@link #setAdsLoaderProvider(AdsLoader.Provider)} and
-   * {@link #setAdViewProvider(AdViewProvider)}.
    *
    * @return This factory, for convenience.
    */
@@ -505,7 +451,9 @@ public final class DefaultMediaSourceFactory implements MediaSourceFactory {
   /**
    * Sets whether to delegate end-position clipping to {@link MediaPeriod} instances.
    *
-   * <p>The default value is determined by {@link Flags#FLAG_ENABLE_CLIPPING_IN_MEDIA_PERIOD}.
+   * <p>The default value is {@code false}. End-position clipping is delegated to {@link
+   * MediaPeriod} instances if either this method is set to {@code true} or {@link
+   * Flags#FLAG_ENABLE_CLIPPING_IN_MEDIA_PERIOD} is enabled.
    *
    * @param enableClippingInMediaPeriod Whether to delegate end-position clipping to {@link
    *     MediaPeriod} instances.
@@ -720,8 +668,8 @@ public final class DefaultMediaSourceFactory implements MediaSourceFactory {
     if (adsLoaderProvider == null || adViewProvider == null) {
       Log.w(
           TAG,
-          "Playing media without ads. Configure ad support by calling setAdsLoaderProvider and"
-              + " setAdViewProvider.");
+          "Playing media without ads. Configure ad support by calling"
+              + " setLocalAdInsertionComponents.");
       return mediaSource;
     }
     @Nullable AdsLoader adsLoader = adsLoaderProvider.getAdsLoader(adsConfiguration);

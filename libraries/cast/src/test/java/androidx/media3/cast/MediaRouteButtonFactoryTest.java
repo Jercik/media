@@ -19,6 +19,7 @@ package androidx.media3.cast;
 import static com.google.common.truth.Truth.assertThat;
 import static java.util.concurrent.TimeUnit.SECONDS;
 import static org.junit.Assert.assertThrows;
+import static org.mockito.Mockito.lenient;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -51,13 +52,14 @@ import org.mockito.Captor;
 import org.mockito.Mock;
 import org.mockito.junit.MockitoJUnit;
 import org.mockito.junit.MockitoRule;
+import org.mockito.quality.Strictness;
 import org.robolectric.fakes.RoboMenu;
 
 /** Tests for {@link MediaRouteButtonFactory}. */
 @RunWith(AndroidJUnit4.class)
 public final class MediaRouteButtonFactoryTest {
 
-  @Rule public final MockitoRule mocks = MockitoJUnit.rule();
+  @Rule public final MockitoRule mocks = MockitoJUnit.rule().strictness(Strictness.STRICT_STUBS);
 
   private static final int MENU_ITEM_ID = 123;
 
@@ -79,9 +81,11 @@ public final class MediaRouteButtonFactoryTest {
             ApplicationProvider.getApplicationContext(), R.style.Theme_TestAppTheme);
     mediaRouteSelector = new MediaRouteSelector.Builder().addControlCategory("category").build();
     cast = Cast.getSingletonInstance(context);
-    when(mockCastContextInitializer.init()).thenReturn(mockCastContextTask);
-    when(mockCastContext.getSessionManager()).thenReturn(mockSessionManager);
-    when(mockCastContext.getMergedSelector()).thenReturn(mediaRouteSelector);
+    // Shared defaults are stubbed leniently so STRICT_STUBS won't fail tests that don't use them,
+    // while still catching unused stubbings in individual tests.
+    lenient().when(mockCastContextInitializer.init()).thenReturn(mockCastContextTask);
+    lenient().when(mockCastContext.getSessionManager()).thenReturn(mockSessionManager);
+    lenient().when(mockCastContext.getMergedSelector()).thenReturn(mediaRouteSelector);
   }
 
   @After
@@ -176,7 +180,7 @@ public final class MediaRouteButtonFactoryTest {
     listener.onComplete(mockCastContextTask);
     assertThat(cast.getCastContextLoadFailure()).isEqualTo(exception);
 
-    MediaRouteButton mediaRouteButton = new MediaRouteButton(context);
+    MediaRouteButton mediaRouteButton = createUnstyledMediaRouteButton();
     ListenableFuture<Void> future =
         MediaRouteButtonFactory.setUpMediaRouteButton(context, mediaRouteButton);
 
@@ -203,7 +207,7 @@ public final class MediaRouteButtonFactoryTest {
   public void setUpMediaRouteButton_withSuccessfulInit_setsSelector() throws Exception {
     cast = Cast.getSingletonInstance(mockCastContext);
 
-    MediaRouteButton mediaRouteButton = new MediaRouteButton(context);
+    MediaRouteButton mediaRouteButton = createUnstyledMediaRouteButton();
     ListenableFuture<Void> future =
         MediaRouteButtonFactory.setUpMediaRouteButton(context, mediaRouteButton);
 
@@ -214,7 +218,7 @@ public final class MediaRouteButtonFactoryTest {
   @Test
   public void setUpMediaRouteButton_onBackgroundThread_throwsException() throws Exception {
     cast = Cast.getSingletonInstance(mockCastContext);
-    MediaRouteButton mediaRouteButton = new MediaRouteButton(context);
+    MediaRouteButton mediaRouteButton = createUnstyledMediaRouteButton();
     AtomicReference<Throwable> exceptionRef = new AtomicReference<>();
     CountDownLatch latch = new CountDownLatch(1);
 
@@ -232,5 +236,13 @@ public final class MediaRouteButtonFactoryTest {
 
     Throwable thrown = exceptionRef.get();
     assertThat(thrown).isInstanceOf(IllegalStateException.class);
+  }
+
+  private MediaRouteButton createUnstyledMediaRouteButton() {
+    // Pass defStyleAttr = 0 to omit the default icon style so MediaRouteButton's constructor does
+    // not launch an unawaited AsyncTask that can outlive teardown.
+    // TODO: b/597041757 - Use new MediaRouteButton(context) once icon loading is deferred or
+    // controllable via an Executor.
+    return new MediaRouteButton(context, /* attrs= */ null, /* defStyleAttr= */ 0);
   }
 }

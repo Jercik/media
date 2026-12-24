@@ -85,10 +85,12 @@ import androidx.media3.exoplayer.trackselection.TrackSelectorResult;
 import androidx.media3.exoplayer.upstream.BandwidthMeter;
 import androidx.media3.exoplayer.video.VideoFrameMetadataListener;
 import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableSet;
 import com.google.common.math.DoubleMath;
 import java.io.IOException;
 import java.math.RoundingMode;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.Locale;
@@ -216,10 +218,19 @@ import org.jspecify.annotations.Nullable;
    */
   private static final long DURATION_TO_ADVANCE_READING_THRESHOLD_US = 10 * C.MICROS_PER_SECOND;
 
+  /**
+   * If the playback duration to the next media item is under this threshold then an individual
+   * renderer's reading period may advance before all renderers have finished reading the current
+   * period.
+   */
+  private static final long DURATION_TO_ADVANCE_READING_PER_STREAM_THRESHOLD_US =
+      3 * C.MICROS_PER_SECOND;
+
   private final RendererHolder[] renderers;
   private final RendererCapabilities[] rendererCapabilities;
   private final boolean[] rendererReportedReady;
   private final TrackSelector trackSelector;
+  private final @Nullable ScrubbingTrackSelector scrubbingTrackSelector;
   private final TrackSelectorResult emptyTrackSelectorResult;
   private final LoadControl loadControl;
   private final HandlerWrapper handler;
@@ -227,8 +238,6 @@ import org.jspecify.annotations.Nullable;
   private final Looper playbackLooper;
   private final Timeline.Window window;
   private final Timeline.Period period;
-  private final long backBufferDurationUs;
-  private final boolean retainBackBufferFromKeyframe;
   private final DefaultMediaClock mediaClock;
   private final ArrayList<PendingMessageInfo> pendingMessages;
   private final Clock clock;
@@ -256,7 +265,7 @@ import org.jspecify.annotations.Nullable;
   private PlaybackInfoUpdate playbackInfoUpdate;
   private boolean releasedOnApplicationThread;
   private boolean pauseAtEndOfWindow;
-  private boolean pendingPauseAtEndOfPeriod;
+  private boolean pendingPauseAtEndOfPlayingPeriod;
   private boolean isRebuffering;
   private long lastRebufferRealtimeMs;
   private boolean shouldContinueLoading;
@@ -305,6 +314,10 @@ import org.jspecify.annotations.Nullable;
       boolean enforceAdPlaybackOnTimelineRefresh) {
     this.playbackInfoUpdateListener = playbackInfoUpdateListener;
     this.trackSelector = trackSelector;
+    this.scrubbingTrackSelector =
+        Flags.isEnabled(Flags.FLAG_KEEP_TRACKS_SELECTED_DURING_SCRUBBING)
+            ? new ScrubbingTrackSelector(trackSelector)
+            : null;
     this.emptyTrackSelectorResult = emptyTrackSelectorResult;
     this.loadControl = loadControl;
     this.repeatMode = repeatMode;
@@ -327,8 +340,6 @@ import org.jspecify.annotations.Nullable;
 
     playbackMaybeBecameStuckAtMs = C.TIME_UNSET;
     lastRebufferRealtimeMs = C.TIME_UNSET;
-    backBufferDurationUs = loadControl.getBackBufferDurationUs(playerId);
-    retainBackBufferFromKeyframe = loadControl.retainBackBufferFromKeyframe(playerId);
     lastPreloadPoolInvalidationTimeline = Timeline.EMPTY;
 
     playbackInfo = PlaybackInfo.createDummy(emptyTrackSelectorResult);
@@ -410,7 +421,7 @@ import org.jspecify.annotations.Nullable;
     return new MediaPeriodHolder(
         rendererCapabilities,
         rendererPositionOffsetUs,
-        trackSelector,
+        scrubbingTrackSelector != null ? scrubbingTrackSelector : trackSelector,
         loadControl.getAllocator(playerId),
         mediaSourceList,
         mediaPeriodInfo,
@@ -913,7 +924,14 @@ import org.jspecify.annotations.Nullable;
             periodToRemoveAfter = periodToRemoveAfter.getNext();
           }
         }
-        queue.removeAfter(periodToRemoveAfter);
+        if (periodToRemoveAfter != null) {
+          for (int i = 0; i < renderers.length; i++) {
+            if (isRendererReadingFromPeriodAfter(i, periodToRemoveAfter)) {
+              disableAndResetRenderer(i);
+            }
+          }
+          queue.removeAfter(periodToRemoveAfter);
+        }
         if (playbackInfo.playbackState != Player.STATE_ENDED) {
           maybeContinueLoading();
           handler.sendEmptyMessage(MSG_DO_SOME_WORK);
@@ -927,13 +945,8 @@ import org.jspecify.annotations.Nullable;
         disableAndResetPrewarmingRenderers();
         MediaPeriodHolder earliestReadingPeriod = checkNotNull(queue.getEarliestReadingPeriod());
         for (int i = 0; i < renderers.length; i++) {
-          if (i == e.rendererIndex || queue.getReadingPeriod(i) != earliestReadingPeriod) {
-            try {
-              disableRenderer(i);
-            } catch (ExoPlaybackException disableException) {
-              Log.e(TAG, "Failed to disable renderer.", disableException);
-            }
-            renderers[i].reset();
+          if (i == e.rendererIndex || isRendererReadingFromPeriodAfter(i, earliestReadingPeriod)) {
+            disableAndResetRenderer(i);
           }
         }
         queue.removeAfter(earliestReadingPeriod);
@@ -952,7 +965,8 @@ import org.jspecify.annotations.Nullable;
           // We encountered a renderer error while reading ahead. Force-update the playback position
           // to the failing item to ensure correct retry or that the user-visible error is reported
           // after the transition.
-          MediaPeriodHolder period = queue.getPlayingPeriod();
+          MediaPeriodHolder oldPlayingPeriodHolder = queue.getPlayingPeriod();
+          MediaPeriodHolder period = oldPlayingPeriodHolder;
           while (period != null && !Objects.equals(period.info.id, e.mediaPeriodId)) {
             period = period.getNext();
           }
@@ -963,16 +977,18 @@ import org.jspecify.annotations.Nullable;
             queue.advancePlayingPeriod();
           }
           MediaPeriodHolder newPlayingPeriodHolder = checkNotNull(queue.getPlayingPeriod());
-          // Send already pending updates if needed before making further changes to PlaybackInfo.
-          maybeNotifyPlaybackInfoChanged(msg.what);
-          playbackInfo =
-              handlePositionDiscontinuity(
-                  newPlayingPeriodHolder.info.id,
-                  newPlayingPeriodHolder.info.startPositionUs,
-                  newPlayingPeriodHolder.info.requestedContentPositionUs,
-                  /* discontinuityStartPositionUs= */ newPlayingPeriodHolder.info.startPositionUs,
-                  /* reportDiscontinuity= */ true,
-                  Player.DISCONTINUITY_REASON_AUTO_TRANSITION);
+          if (!Objects.equals(oldPlayingPeriodHolder, newPlayingPeriodHolder)) {
+            // Send already pending updates if needed before making further changes to PlaybackInfo.
+            maybeNotifyPlaybackInfoChanged(msg.what);
+            playbackInfo =
+                handlePositionDiscontinuity(
+                    newPlayingPeriodHolder.info.id,
+                    newPlayingPeriodHolder.info.startPositionUs,
+                    newPlayingPeriodHolder.info.requestedContentPositionUs,
+                    /* discontinuityStartPositionUs= */ newPlayingPeriodHolder.info.startPositionUs,
+                    /* reportDiscontinuity= */ true,
+                    Player.DISCONTINUITY_REASON_AUTO_TRANSITION);
+          }
         }
 
         if (e.isRecoverable
@@ -1271,12 +1287,24 @@ import org.jspecify.annotations.Nullable;
   private void setPauseAtEndOfWindowInternal(boolean pauseAtEndOfWindow)
       throws ExoPlaybackException {
     this.pauseAtEndOfWindow = pauseAtEndOfWindow;
-    resetPendingPauseAtEndOfPeriod();
-    if (pendingPauseAtEndOfPeriod && isReadingAhead()) {
-      // When pausing is required, we need to set the streams of the playing period final. If we
-      // already started reading the next period, we need to flush the renderers.
-      seekToCurrentPosition(/* sendDiscontinuity= */ true);
-      handleLoadingMediaPeriodChanged(/* loadingTrackSelectionChanged= */ false);
+    resetPendingPauseAtEndOfPlayingPeriod();
+    if (pauseAtEndOfWindow) {
+      @Nullable MediaPeriodHolder lastPeriodInWindow = getLastPeriodInPlayingWindow();
+      if (lastPeriodInWindow != null) {
+        if (isReadingAfterPeriod(lastPeriodInWindow)) {
+          // When pausing is required, we need to set the streams of the last period in the window
+          // final. If we already started reading past it, we need to flush the renderers.
+          seekToCurrentPosition(/* sendDiscontinuity= */ true);
+        } else if (isPrewarmingAfterPeriod(lastPeriodInWindow)) {
+          // A renderer prewarming a period after the window is not ended when the window ends,
+          // so playback would get stuck there instead of pausing. Stop prewarming after the
+          // window and remove those periods. Prewarming inside the window is not affected.
+          disableAndResetPrewarmingRenderersAfter(lastPeriodInWindow);
+          queue.removeAfter(lastPeriodInWindow);
+          handleLoadingMediaPeriodChanged(/* loadingTrackSelectionChanged= */ false);
+          maybeContinueLoading();
+        }
+      }
     }
   }
 
@@ -1499,7 +1527,8 @@ import org.jspecify.annotations.Nullable;
     if (playingPeriodHolder.prepared) {
       rendererPositionElapsedRealtimeUs = msToUs(clock.elapsedRealtime());
       playingPeriodHolder.mediaPeriod.discardBuffer(
-          playbackInfo.positionUs - backBufferDurationUs, retainBackBufferFromKeyframe);
+          playbackInfo.positionUs - loadControl.getBackBufferDurationUs(playerId),
+          loadControl.retainBackBufferFromKeyframe(playerId));
       for (int i = 0; i < renderers.length; i++) {
         RendererHolder renderer = renderers[i];
         if (renderer.getEnabledRendererCount() == 0) {
@@ -1531,8 +1560,8 @@ import org.jspecify.annotations.Nullable;
             && playingPeriodHolder.prepared
             && (playingPeriodDurationUs == C.TIME_UNSET
                 || playingPeriodDurationUs <= playbackInfo.positionUs);
-    if (finishedRendering && pendingPauseAtEndOfPeriod) {
-      pendingPauseAtEndOfPeriod = false;
+    if (finishedRendering && pendingPauseAtEndOfPlayingPeriod) {
+      pendingPauseAtEndOfPlayingPeriod = false;
       setPlayWhenReadyInternal(
           /* playWhenReady= */ false,
           playbackInfo.playbackSuppressionReason,
@@ -1863,8 +1892,13 @@ import org.jspecify.annotations.Nullable;
   private long seekToPeriodPosition(
       MediaPeriodId periodId, long periodPositionUs, boolean forceBufferingState)
       throws ExoPlaybackException {
-    // Force disable renderers if they are reading from a period other than the one being played.
-    return seekToPeriodPosition(periodId, periodPositionUs, isReadingAhead(), forceBufferingState);
+    // Force disable all renderers if reading ahead without per-stream progression. With per-stream
+    // progression enabled, only renderers reading past the target period need to be disabled.
+    return seekToPeriodPosition(
+        periodId,
+        periodPositionUs,
+        /* forceDisableRenderers= */ !perStreamMediaProgressionEnabled && isReadingAhead(),
+        forceBufferingState);
   }
 
   private long seekToPeriodPosition(
@@ -1907,6 +1941,20 @@ import org.jspecify.annotations.Nullable;
         enableRenderers();
         setAllRenderersToCorrectState(newPlayingPeriodHolder);
       }
+    } else if (perStreamMediaProgressionEnabled
+        && newPlayingPeriodHolder != null
+        && isReadingAhead()) {
+      // Disable pre-warming before removing following periods and re-enabling renderers.
+      disableAndResetPrewarmingRenderers();
+      for (int i = 0; i < renderers.length; i++) {
+        if (renderers[i].isRendererEnabled()
+            && !renderers[i].isReadingFromPeriod(newPlayingPeriodHolder)) {
+          disableRenderer(i);
+        }
+      }
+      queue.removeAfter(newPlayingPeriodHolder);
+      enableRenderers();
+      setAllRenderersToCorrectState(newPlayingPeriodHolder);
     }
 
     // Disable pre-warming as following logic will reset any pre-warming media periods.
@@ -1939,7 +1987,8 @@ import org.jspecify.annotations.Nullable;
         } else {
           periodPositionUs = newPlayingPeriodHolder.mediaPeriod.seekToUs(periodPositionUs);
           newPlayingPeriodHolder.mediaPeriod.discardBuffer(
-              periodPositionUs - backBufferDurationUs, retainBackBufferFromKeyframe);
+              periodPositionUs - loadControl.getBackBufferDurationUs(playerId),
+              loadControl.retainBackBufferFromKeyframe(playerId));
         }
       }
       resetRendererPosition(
@@ -2007,6 +2056,7 @@ import org.jspecify.annotations.Nullable;
 
   private void setScrubbingModeEnabledInternal(boolean scrubbingModeEnabled)
       throws ExoPlaybackException {
+    boolean disabledTrackTypesChanged = updateScrubbingDisabledTrackTypes(scrubbingModeEnabled);
     if (!scrubbingModeEnabled) {
       if (queuedSeekWhileScrubbing != null
           && seekIsPendingWhileScrubbing
@@ -2023,26 +2073,41 @@ import org.jspecify.annotations.Nullable;
       handler.removeMessages(MSG_SEEK_COMPLETED_IN_SCRUBBING_MODE);
       if (queuedSeekWhileScrubbing != null) {
         // Immediately seek to the latest received scrub position (interrupting a pending seek).
-        seekToInternal(queuedSeekWhileScrubbing);
+        SeekPosition seekPosition = queuedSeekWhileScrubbing;
         queuedSeekWhileScrubbing = null;
-        // Set value to false as subsequent seeks should pre-empt the newly-queued seek.
-        seekIsPendingWhileScrubbing = false;
+        try {
+          seekToInternal(seekPosition);
+        } finally {
+          // Set value to false as subsequent seeks should pre-empt the newly-queued seek.
+          seekIsPendingWhileScrubbing = false;
+          this.scrubbingModeEnabled = false;
+        }
       }
     }
     this.scrubbingModeEnabled = scrubbingModeEnabled;
-    applyScrubbingModeParameters();
+    applyScrubbingModeParameters(disabledTrackTypesChanged);
     // TODO: b/351775500 - Work out how to keep the boosted op rate until the final seek completes.
   }
 
   private void setScrubbingModeParametersInternal(ScrubbingModeParameters scrubbingModeParameters)
       throws ExoPlaybackException {
     this.scrubbingModeParameters = scrubbingModeParameters;
-    applyScrubbingModeParameters();
+    applyScrubbingModeParameters(updateScrubbingDisabledTrackTypes(scrubbingModeEnabled));
   }
 
-  private void applyScrubbingModeParameters() throws ExoPlaybackException {
+  private boolean updateScrubbingDisabledTrackTypes(boolean scrubbingModeEnabled) {
+    return scrubbingTrackSelector != null
+        && scrubbingTrackSelector.setDisabledTrackTypes(
+            scrubbingModeEnabled ? scrubbingModeParameters.disabledTrackTypes : ImmutableSet.of());
+  }
+
+  private void applyScrubbingModeParameters(boolean disabledTrackTypesChanged)
+      throws ExoPlaybackException {
     for (RendererHolder renderer : renderers) {
       renderer.setScrubbingMode(scrubbingModeEnabled ? scrubbingModeParameters : null);
+    }
+    if (disabledTrackTypesChanged) {
+      reselectTracksInternal();
     }
   }
 
@@ -2405,9 +2470,26 @@ import org.jspecify.annotations.Nullable;
 
   private void disableRenderer(int rendererIndex) throws ExoPlaybackException {
     int enabledRendererCountBeforeDisabling = renderers[rendererIndex].getEnabledRendererCount();
-    renderers[rendererIndex].disable(mediaClock);
-    maybeTriggerOnRendererReadyChanged(rendererIndex, /* allowsPlayback= */ false);
-    enabledRendererCount -= enabledRendererCountBeforeDisabling;
+    try {
+      renderers[rendererIndex].disable(mediaClock);
+    } finally {
+      maybeTriggerOnRendererReadyChanged(rendererIndex, /* allowsPlayback= */ false);
+      enabledRendererCount -=
+          enabledRendererCountBeforeDisabling - renderers[rendererIndex].getEnabledRendererCount();
+    }
+  }
+
+  private void disableAndResetRenderer(int rendererIndex) {
+    try {
+      disableRenderer(rendererIndex);
+    } catch (RuntimeException | ExoPlaybackException disableException) {
+      Log.e(TAG, "Failed to disable renderer.", disableException);
+    }
+    try {
+      renderers[rendererIndex].reset();
+    } catch (RuntimeException resetException) {
+      Log.e(TAG, "Failed to reset renderer.", resetException);
+    }
   }
 
   private void disableAndResetPrewarmingRenderers() {
@@ -2421,6 +2503,25 @@ import org.jspecify.annotations.Nullable;
           enabledRendererCountBeforeDisabling - renderer.getEnabledRendererCount();
     }
     prewarmingMediaPeriodDiscontinuity = C.TIME_UNSET;
+  }
+
+  /**
+   * Disables and resets the renderers that are prewarming a period after {@code periodHolder} in
+   * the queue. Renderers prewarming {@code periodHolder} or an earlier period keep prewarming.
+   */
+  private void disableAndResetPrewarmingRenderersAfter(MediaPeriodHolder periodHolder) {
+    for (int i = 0; i < renderers.length; i++) {
+      if (!isRendererPrewarmingAfterPeriod(i, periodHolder)) {
+        continue;
+      }
+      int enabledRendererCountBeforeDisabling = renderers[i].getEnabledRendererCount();
+      renderers[i].disablePrewarming(mediaClock);
+      enabledRendererCount -=
+          enabledRendererCountBeforeDisabling - renderers[i].getEnabledRendererCount();
+    }
+    if (!areRenderersPrewarming()) {
+      prewarmingMediaPeriodDiscontinuity = C.TIME_UNSET;
+    }
   }
 
   private boolean isPeriodPrewarming(MediaPeriodHolder periodHolder) {
@@ -2452,6 +2553,18 @@ import org.jspecify.annotations.Nullable;
     MediaPeriodHolder period = earliestReadingPeriod.getNext();
     while (period != null) {
       if (period.info.id.equals(periodId)) {
+        return true;
+      }
+      period = period.getNext();
+    }
+    return false;
+  }
+
+  private boolean isRendererReadingFromPeriodAfter(
+      int rendererIndex, MediaPeriodHolder basePeriod) {
+    MediaPeriodHolder period = basePeriod.getNext();
+    while (period != null) {
+      if (renderers[rendererIndex].isReadingFromPeriod(period)) {
         return true;
       }
       period = period.getNext();
@@ -2498,19 +2611,30 @@ import org.jspecify.annotations.Nullable;
     }
 
     if (selectionsChangedForReadPeriod) {
-      // Update streams and rebuffer for the new selection, recreating all streams if reading ahead.
+      // Update streams and rebuffer for the new selection, recreating all streams if reading ahead
+      // (or only streams for renderers reading past the playing period with per-stream
+      // progression).
       MediaPeriodHolder playingPeriodHolder = queue.getPlayingPeriod();
+      boolean[] forceRecreateStreamFlags = new boolean[renderers.length];
+      if (perStreamMediaProgressionEnabled) {
+        for (int i = 0; i < renderers.length; i++) {
+          forceRecreateStreamFlags[i] =
+              !Objects.equals(queue.getReadingPeriod(i), playingPeriodHolder);
+        }
+      }
       @MediaPeriodQueue.UpdatePeriodQueueResult
       int removeAfterResult = queue.removeAfter(playingPeriodHolder);
-      boolean recreateStreams =
-          (removeAfterResult & UPDATE_PERIOD_QUEUE_ALTERED_READING_PERIOD) != 0;
+      if (!perStreamMediaProgressionEnabled
+          && (removeAfterResult & UPDATE_PERIOD_QUEUE_ALTERED_READING_PERIOD) != 0) {
+        Arrays.fill(forceRecreateStreamFlags, true);
+      }
 
       boolean[] streamResetFlags = new boolean[renderers.length];
       long periodPositionUs =
           playingPeriodHolder.applyTrackSelection(
               checkNotNull(newPlayingPeriodTrackSelectorResult),
               playbackInfo.positionUs,
-              recreateStreams,
+              forceRecreateStreamFlags,
               streamResetFlags);
       boolean hasDiscontinuity =
           playbackInfo.playbackState != Player.STATE_ENDED
@@ -2740,7 +2864,7 @@ import org.jspecify.annotations.Nullable;
                 positionUpdate.reportDiscontinuity,
                 positionUpdate.discontinuityReason);
       }
-      resetPendingPauseAtEndOfPeriod();
+      resetPendingPauseAtEndOfPlayingPeriod();
       resolvePendingMessagePositions(
           /* newTimeline= */ timeline, /* previousTimeline= */ playbackInfo.timeline);
       playbackInfo = playbackInfo.copyWithTimeline(timeline);
@@ -2861,7 +2985,7 @@ import org.jspecify.annotations.Nullable;
   }
 
   private void maybeUpdatePrewarmingPeriods() throws ExoPlaybackException {
-    if (pendingPauseAtEndOfPeriod
+    if (pendingPauseAtEndOfPlayingPeriod
         || !hasSecondaryRenderers
         || isPrewarmingDisabledUntilNextTransition) {
       return;
@@ -2891,7 +3015,7 @@ import org.jspecify.annotations.Nullable;
 
   private void maybeUpdatePrewarmingPeriod() throws ExoPlaybackException {
     // TODO: Add limit as to not enable waiting renderer too early
-    if (pendingPauseAtEndOfPeriod
+    if (pendingPauseAtEndOfPlayingPeriod
         || !hasSecondaryRenderers
         || isPrewarmingDisabledUntilNextTransition
         || areRenderersPrewarming()) {
@@ -2900,6 +3024,7 @@ import org.jspecify.annotations.Nullable;
     @Nullable MediaPeriodHolder prewarmingPeriodHolder = queue.getEarliestPrewarmingPeriod();
     if (prewarmingPeriodHolder == null
         || !prewarmingPeriodHolder.prepared
+        || hasPendingPauseAtEndOfPeriod(prewarmingPeriodHolder)
         || prewarmingPeriodHolder.getNext() == null
         || !prewarmingPeriodHolder.getNext().prepared
         || !canAdvancePrewarmingPeriodSynchronously(prewarmingPeriodHolder)) {
@@ -2930,6 +3055,7 @@ import org.jspecify.annotations.Nullable;
     @Nullable MediaPeriodHolder prewarmingPeriodHolder = queue.getPrewarmingPeriod(index);
     if (prewarmingPeriodHolder == null
         || !prewarmingPeriodHolder.prepared
+        || hasPendingPauseAtEndOfPeriod(prewarmingPeriodHolder)
         || !Objects.equals(prewarmingPeriodHolder, queue.getReadingPeriod(index))
         || prewarmingPeriodHolder.getNext() == null
         || !prewarmingPeriodHolder.getNext().prepared
@@ -3058,10 +3184,11 @@ import org.jspecify.annotations.Nullable;
       return;
     }
 
-    if (readingPeriodHolder.getNext() == null || pendingPauseAtEndOfPeriod) {
+    boolean pendingPauseAtEndOfReadingPeriod = hasPendingPauseAtEndOfPeriod(readingPeriodHolder);
+    if (readingPeriodHolder.getNext() == null || pendingPauseAtEndOfReadingPeriod) {
       // We don't have a successor to advance the reading period to or we want to let them end
       // intentionally to pause at the end of the period.
-      if (readingPeriodHolder.info.isFinal || pendingPauseAtEndOfPeriod) {
+      if (readingPeriodHolder.info.isFinal || pendingPauseAtEndOfReadingPeriod) {
         if (renderer.isReadingFromPeriod(readingPeriodHolder)) {
           // Defer setting the stream as final until the renderer has actually consumed the whole
           // stream in case of playlist changes that cause the stream to be no longer final.
@@ -3107,14 +3234,17 @@ import org.jspecify.annotations.Nullable;
       }
     }
 
-    if (!haveAllRenderersFinishedReading(readingPeriodHolder)
-        && !isSafeToAdvancePerStream(readingPeriodHolder)) {
+    boolean allRenderersFinishedReading = haveAllRenderersFinishedReading(readingPeriodHolder);
+    long advanceReadingThresholdUs =
+        allRenderersFinishedReading
+            ? DURATION_TO_ADVANCE_READING_THRESHOLD_US
+            : DURATION_TO_ADVANCE_READING_PER_STREAM_THRESHOLD_US;
+    if (readingPeriodHolder.getNext().prepared
+        && getDurationToMediaPeriodUs(readingPeriodHolder.getNext()) > advanceReadingThresholdUs) {
       return;
     }
 
-    if (readingPeriodHolder.getNext().prepared
-        && getDurationToMediaPeriodUs(readingPeriodHolder.getNext())
-            > DURATION_TO_ADVANCE_READING_THRESHOLD_US) {
+    if (!allRenderersFinishedReading && !isSafeToAdvancePerStream(readingPeriodHolder)) {
       return;
     }
 
@@ -3134,10 +3264,11 @@ import org.jspecify.annotations.Nullable;
       return;
     }
 
-    if (readingPeriodHolder.getNext() == null || pendingPauseAtEndOfPeriod) {
+    boolean pendingPauseAtEndOfReadingPeriod = hasPendingPauseAtEndOfPeriod(readingPeriodHolder);
+    if (readingPeriodHolder.getNext() == null || pendingPauseAtEndOfReadingPeriod) {
       // We don't have a successor to advance the reading period to or we want to let them end
       // intentionally to pause at the end of the period.
-      if (readingPeriodHolder.info.isFinal || pendingPauseAtEndOfPeriod) {
+      if (readingPeriodHolder.info.isFinal || pendingPauseAtEndOfReadingPeriod) {
         for (RendererHolder renderer : renderers) {
           if (!renderer.isReadingFromPeriod(readingPeriodHolder)) {
             continue;
@@ -3470,7 +3601,7 @@ import org.jspecify.annotations.Nullable;
               /* discontinuityStartPositionUs= */ newPlayingPeriodHolder.info.startPositionUs,
               /* reportDiscontinuity= */ !isCancelledSSAIAdTransition,
               Player.DISCONTINUITY_REASON_AUTO_TRANSITION);
-      resetPendingPauseAtEndOfPeriod();
+      resetPendingPauseAtEndOfPlayingPeriod();
       updatePlaybackPositions();
       for (int i = 0; i < renderers.length; i++) {
         if (isRendererPrewarming(i)
@@ -3534,17 +3665,96 @@ import org.jspecify.annotations.Nullable;
     }
   }
 
-  private void resetPendingPauseAtEndOfPeriod() {
+  private void resetPendingPauseAtEndOfPlayingPeriod() {
     @Nullable MediaPeriodHolder playingPeriod = queue.getPlayingPeriod();
-    pendingPauseAtEndOfPeriod =
+    pendingPauseAtEndOfPlayingPeriod =
         playingPeriod != null && playingPeriod.info.isLastInTimelineWindow && pauseAtEndOfWindow;
+  }
+
+  /**
+   * Returns whether a pause is still pending at the end of {@code periodHolder}, in which case
+   * renderers must not read or prewarm beyond it.
+   *
+   * <p>For the playing period, this is {@link #pendingPauseAtEndOfPlayingPeriod}, which is cleared
+   * once the pause has happened so that reading can continue into the next window. For any other
+   * period, this is whether it is the last period in its window while {@link #pauseAtEndOfWindow}
+   * is set.
+   */
+  private boolean hasPendingPauseAtEndOfPeriod(MediaPeriodHolder periodHolder) {
+    return periodHolder == queue.getPlayingPeriod()
+        ? pendingPauseAtEndOfPlayingPeriod
+        : pauseAtEndOfWindow && periodHolder.info.isLastInTimelineWindow;
+  }
+
+  /**
+   * Returns the last period of the window that is currently playing, or {@code null} if that period
+   * is not in the queue yet.
+   */
+  private @Nullable MediaPeriodHolder getLastPeriodInPlayingWindow() {
+    @Nullable MediaPeriodHolder periodHolder = queue.getPlayingPeriod();
+    while (periodHolder != null && !periodHolder.info.isLastInTimelineWindow) {
+      periodHolder = periodHolder.getNext();
+    }
+    return periodHolder;
+  }
+
+  /**
+   * Returns whether the reading period of any renderer is after {@code periodHolder} in the queue.
+   */
+  private boolean isReadingAfterPeriod(MediaPeriodHolder periodHolder) {
+    @Nullable MediaPeriodHolder next = periodHolder.getNext();
+    while (next != null) {
+      for (int i = 0; i < renderers.length; i++) {
+        if (next.equals(queue.getReadingPeriod(i))) {
+          return true;
+        }
+      }
+      next = next.getNext();
+    }
+    return false;
+  }
+
+  /**
+   * Returns whether any renderer is prewarming a period after {@code periodHolder} in the queue.
+   */
+  private boolean isPrewarmingAfterPeriod(MediaPeriodHolder periodHolder) {
+    for (int i = 0; i < renderers.length; i++) {
+      if (isRendererPrewarmingAfterPeriod(i, periodHolder)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /**
+   * Returns whether the renderer at {@code rendererIndex} is prewarming a period after {@code
+   * periodHolder} in the queue.
+   */
+  private boolean isRendererPrewarmingAfterPeriod(
+      int rendererIndex, MediaPeriodHolder periodHolder) {
+    if (!hasSecondaryRenderers) {
+      return false;
+    }
+    @Nullable MediaPeriodHolder prewarmingPeriod = queue.getPrewarmingPeriod(rendererIndex);
+    if (prewarmingPeriod == null
+        || !renderers[rendererIndex].isPrewarmingPeriod(prewarmingPeriod)) {
+      return false;
+    }
+    @Nullable MediaPeriodHolder next = periodHolder.getNext();
+    while (next != null) {
+      if (next.equals(prewarmingPeriod)) {
+        return true;
+      }
+      next = next.getNext();
+    }
+    return false;
   }
 
   private boolean shouldAdvancePlayingPeriod() {
     if (!shouldPlayWhenReady()) {
       return false;
     }
-    if (pendingPauseAtEndOfPeriod) {
+    if (pendingPauseAtEndOfPlayingPeriod) {
       return false;
     }
     MediaPeriodHolder playingPeriodHolder = queue.getPlayingPeriod();
@@ -3628,6 +3838,15 @@ import org.jspecify.annotations.Nullable;
     if (queue.isLoading(mediaPeriod)) {
       queue.reevaluateBuffer(rendererPositionUs);
       maybeContinueLoading();
+      MediaPeriodHolder loadingPeriod = queue.getLoadingPeriod();
+      // Wake doSomeWork when loading finishes if the playback loop is sleeping for offload or
+      // longer than BUFFERING_MAXIMUM_INTERVAL_MS (indicated by useEstimatedPosition), so sparse
+      // renderers waiting on SampleStream.Listener read end-of-stream promptly.
+      if (loadingPeriod != null
+          && loadingPeriod.getNextLoadPositionUs() == C.TIME_END_OF_SOURCE
+          && playbackInfo.useEstimatedPosition) {
+        handler.sendEmptyMessage(MSG_DO_SOME_WORK);
+      }
     } else if (queue.isPreloading(mediaPeriod)) {
       maybeContinuePreloading();
     }
@@ -3708,16 +3927,25 @@ import org.jspecify.annotations.Nullable;
             targetLiveOffsetUs,
             lastRebufferRealtimeMs);
     boolean shouldContinueLoading = loadControl.shouldContinueLoading(loadParameters);
-    MediaPeriodHolder playingPeriodHolder = queue.getPlayingPeriod();
-    if (!shouldContinueLoading
-        && playingPeriodHolder.prepared
-        && bufferedDurationUs < PLAYBACK_BUFFER_EMPTY_THRESHOLD_US
-        && (backBufferDurationUs > 0 || retainBackBufferFromKeyframe)) {
-      // LoadControl doesn't want to continue loading despite no buffered data. Clear back buffer
-      // and try again in case it's blocked on memory usage of the back buffer.
-      playingPeriodHolder.mediaPeriod.discardBuffer(
-          playbackInfo.positionUs, /* toKeyframe= */ false);
-      shouldContinueLoading = loadControl.shouldContinueLoading(loadParameters);
+    if (!shouldContinueLoading && bufferedDurationUs < PLAYBACK_BUFFER_EMPTY_THRESHOLD_US) {
+      if (Flags.isEnabled(Flags.FLAG_LIMIT_PLAYLIST_PRELOAD_BUFFER_BYTES)
+          && queue.hasStartedPreloading()) {
+        // LoadControl doesn't want to continue loading despite no buffered data. Release any
+        // preloaded periods and try again in case it's blocked on memory usage of the preload pool.
+        queue.releasePreloadPool();
+        shouldContinueLoading = loadControl.shouldContinueLoading(loadParameters);
+      }
+      MediaPeriodHolder playingPeriodHolder = queue.getPlayingPeriod();
+      if (!shouldContinueLoading
+          && playingPeriodHolder.prepared
+          && (loadControl.getBackBufferDurationUs(playerId) > 0
+              || loadControl.retainBackBufferFromKeyframe(playerId))) {
+        // LoadControl doesn't want to continue loading despite no buffered data. Clear back buffer
+        // and try again in case it's blocked on memory usage of the back buffer.
+        playingPeriodHolder.mediaPeriod.discardBuffer(
+            playbackInfo.positionUs, /* toKeyframe= */ false);
+        shouldContinueLoading = loadControl.shouldContinueLoading(loadParameters);
+      }
     }
     return shouldContinueLoading;
   }
@@ -3754,7 +3982,7 @@ import org.jspecify.annotations.Nullable;
         deliverPendingMessageAtStartPositionRequired
             || positionUs != playbackInfo.positionUs
             || !mediaPeriodId.equals(playbackInfo.periodId);
-    resetPendingPauseAtEndOfPeriod();
+    resetPendingPauseAtEndOfPlayingPeriod();
     TrackGroupArray trackGroupArray = playbackInfo.trackGroups;
     TrackSelectorResult trackSelectorResult = playbackInfo.trackSelectorResult;
     List<Metadata> staticMetadata = playbackInfo.staticMetadata;

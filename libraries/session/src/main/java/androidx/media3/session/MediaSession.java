@@ -183,28 +183,46 @@ import org.jspecify.annotations.Nullable;
  *       <li>In case the media key events are coming from another package ID than the package ID of
  *         the media app (events coming for instance from Bluetooth), a double tap generating two
  *         key events within a brief amount of time, is converted to {@link Player#seekToNext()}
+ *         (or {@link Player#seekToNextMediaItem()} if {@link Player#COMMAND_SEEK_TO_NEXT} is not
+ *         available)
  *         </li>
  *     </ul>
  *   </td>
  * </tr>
  * <tr>
  *   <td>{@link KeyEvent#KEYCODE_MEDIA_NEXT}</td>
- *   <td>{@link Player#seekToNext()}</td>
+ *   <td>
+ *     {@link Player#seekToNext()}, or {@link Player#seekToNextMediaItem()} if {@link
+ *     Player#COMMAND_SEEK_TO_NEXT} is not available
+ *   </td>
  * </tr>
  * <tr>
  *   <td>{@link KeyEvent#KEYCODE_MEDIA_PREVIOUS}</td>
- *   <td>{@link Player#seekToPrevious()}</td>
+ *   <td>
+ *     {@link Player#seekToPrevious()}, or {@link Player#seekToPreviousMediaItem()} if {@link
+ *     Player#COMMAND_SEEK_TO_PREVIOUS} is not available
+ *   </td>
  * </tr>
  * <tr>
  *   <td>{@link KeyEvent#KEYCODE_MEDIA_STOP}</td>
  *   <td>{@link Player#stop()}</td>
  * </tr>
  * <tr>
- *   <td>{@link KeyEvent#KEYCODE_MEDIA_FAST_FORWARD}</td>
+ *   <td>
+ *     <ul>
+ *       <li>{@link KeyEvent#KEYCODE_MEDIA_FAST_FORWARD}</li>
+ *       <li>{@link KeyEvent#KEYCODE_MEDIA_SKIP_FORWARD}</li>
+ *     </ul>
+ *   </td>
  *   <td>{@link Player#seekForward()}</td>
  * </tr>
  * <tr>
- *   <td>{@link KeyEvent#KEYCODE_MEDIA_REWIND}</td>
+ *   <td>
+ *     <ul>
+ *       <li>{@link KeyEvent#KEYCODE_MEDIA_REWIND}</li>
+ *       <li>{@link KeyEvent#KEYCODE_MEDIA_SKIP_BACKWARD}</li>
+ *     </ul>
+ *   </td>
  *   <td>{@link Player#seekBack()}</td>
  * </tr>
  * </table>
@@ -736,8 +754,6 @@ public class MediaSession {
      *   <li>The controller is part of the Android system (using {@link
      *       android.os.Process#SYSTEM_UID}).
      *   <li>The controller has been granted {@code android.permission.MEDIA_CONTENT_CONTROL}.
-     *   <li>The controller has been granted {@code android.permission.EXECUTE_APP_FUNCTIONS} (from
-     *       API 36).
      *   <li>The controller has been granted {@code android.permission.STATUS_BAR_SERVICE}.
      *   <li>The controller has an enabled notification listener.
      * </ul>
@@ -1783,8 +1799,14 @@ public class MediaSession {
      * Called when a controller is disconnected.
      *
      * <p>Interoperability: For legacy controllers, this is called when the controller doesn't send
-     * any command for a while. It's because there were no explicit disconnection in legacy
-     * controller APIs.
+     * any command for a while, because there is no explicit disconnection in legacy controller
+     * APIs. For legacy {@code android.support.v4.media.MediaBrowserCompat} browsers connected to a
+     * {@link MediaSessionService}, {@link #onConnect} is called once per browser while this method
+     * is called at most once per client process (per client package below API 28), when the last
+     * browser of that process disconnects, with the {@link ControllerInfo} of the first connection.
+     * It is not called for a process that also connected a platform {@link
+     * android.media.browse.MediaBrowser}, or whose {@code MediaBrowserCompat} disconnected before
+     * its connection completed.
      *
      * @param session The session for this event.
      * @param controller The {@linkplain ControllerInfo controller} information.
@@ -2934,6 +2956,7 @@ public class MediaSession {
       bitmapLoader = new CacheBitmapLoader(bitmapLoader);
     }
 
+    @SuppressWarnings("deprecation") // Only called on API 29, before the replacements were added.
     private static ImmutableIntArray getBitmapSizesToAvoidApi29(Context context) {
       // Workaround bug on API 29 where Bitmap size of exactly display size / 6 causes crashes.
       // See https://github.com/androidx/media/issues/3118.

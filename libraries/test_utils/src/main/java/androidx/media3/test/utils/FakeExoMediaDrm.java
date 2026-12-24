@@ -215,28 +215,6 @@ public final class FakeExoMediaDrm implements ExoMediaDrm {
   private int referenceCount;
   private @Nullable OnEventListener onEventListener;
 
-  /**
-   * @deprecated Use {@link Builder} instead.
-   */
-  @Deprecated
-  @SuppressWarnings("deprecation") // Using deprecated constructor to reduce duplication.
-  public FakeExoMediaDrm() {
-    this(/* maxConcurrentSessions= */ Integer.MAX_VALUE);
-  }
-
-  /**
-   * @deprecated Use {@link Builder} instead.
-   */
-  @Deprecated
-  public FakeExoMediaDrm(int maxConcurrentSessions) {
-    this(
-        /* enforceValidKeyResponses= */ true,
-        /* provisionsRequired= */ 0,
-        /* throwNotProvisionedExceptionFromGetKeyRequest= */ false,
-        /* throwNoSuchMethodErrorForProvisioningAndResourceBusy= */ false,
-        maxConcurrentSessions);
-  }
-
   private FakeExoMediaDrm(
       boolean enforceValidKeyResponses,
       int provisionsRequired,
@@ -680,16 +658,18 @@ public final class FakeExoMediaDrm implements ExoMediaDrm {
                     DrmInitData.SchemeData.class.getClassLoader(),
                     DrmInitData.SchemeData.class));
       } else if (SDK_INT >= 29) {
-        this.schemeDatas =
-            ImmutableList.copyOf(
-                in.readParcelableList(
-                    new ArrayList<>(), DrmInitData.SchemeData.class.getClassLoader()));
+        @SuppressWarnings("deprecation") // Type-safe method only available from API 33.
+        List<DrmInitData.SchemeData> schemeDataList =
+            in.readParcelableList(new ArrayList<>(), DrmInitData.SchemeData.class.getClassLoader());
+        this.schemeDatas = ImmutableList.copyOf(schemeDataList);
       } else {
         int schemeDatasSize = in.readInt();
         ImmutableList.Builder<DrmInitData.SchemeData> schemeDatasBuilder = ImmutableList.builder();
         for (int i = 0; i < schemeDatasSize; i++) {
-          schemeDatasBuilder.add(
-              checkNotNull(in.readParcelable(DrmInitData.SchemeData.class.getClassLoader())));
+          @SuppressWarnings("deprecation") // Type-safe method only available from API 33.
+          DrmInitData.@Nullable SchemeData schemeData =
+              in.readParcelable(DrmInitData.SchemeData.class.getClassLoader());
+          schemeDatasBuilder.add(checkNotNull(schemeData));
         }
         this.schemeDatas = schemeDatasBuilder.build();
       }

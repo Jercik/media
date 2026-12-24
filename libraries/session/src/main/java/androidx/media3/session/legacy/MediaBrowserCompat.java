@@ -58,6 +58,7 @@ import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.IBinder;
+import android.os.Looper;
 import android.os.Message;
 import android.os.Messenger;
 import android.os.Parcel;
@@ -70,6 +71,7 @@ import androidx.annotation.IntDef;
 import androidx.annotation.RequiresApi;
 import androidx.annotation.RestrictTo;
 import androidx.collection.ArrayMap;
+import androidx.media3.common.util.BundleCollectionUtil;
 import androidx.media3.common.util.Log;
 import androidx.media3.session.legacy.MediaControllerCompat.TransportControls;
 import java.lang.annotation.Retention;
@@ -208,7 +210,7 @@ public final class MediaBrowserCompat {
   /**
    * Gets the root id.
    *
-   * <p>Note that the root id may become invalid or change when when the browser is disconnected.
+   * <p>Note that the root id may become invalid or change when the browser is disconnected.
    *
    * @throws IllegalStateException if not connected.
    */
@@ -229,8 +231,7 @@ public final class MediaBrowserCompat {
   /**
    * Gets the media session token associated with the media browser.
    *
-   * <p>Note that the session token may become invalid or change when when the browser is
-   * disconnected.
+   * <p>Note that the session token may become invalid or change when the browser is disconnected.
    *
    * @return The session token for the browser, never null.
    * @throws IllegalStateException if not connected.
@@ -1329,7 +1330,7 @@ public final class MediaBrowserCompat {
     private @Nullable WeakReference<Messenger> callbacksMessengerRef;
 
     CallbackHandler(MediaBrowserServiceCallbackImpl callbackImpl) {
-      super();
+      super(checkNotNull(Looper.myLooper()));
       callbackImplRef = new WeakReference<>(callbackImpl);
     }
 
@@ -1359,7 +1360,9 @@ public final class MediaBrowserCompat {
                   callbacksMessenger,
                   data.getString(DATA_MEDIA_ITEM_ID),
                   LegacyParcelableUtil.convertList(
-                      data.getParcelableArrayList(DATA_MEDIA_ITEM_LIST), MediaItem.CREATOR),
+                      BundleCollectionUtil.getParcelableArrayList(
+                          data, DATA_MEDIA_ITEM_LIST, Parcelable.class),
+                      MediaItem.CREATOR),
                   options,
                   notifyChildrenChangedOptions);
               break;
@@ -1508,7 +1511,8 @@ public final class MediaBrowserCompat {
         }
         item =
             LegacyParcelableUtil.convert(
-                resultData.getParcelable(MediaBrowserServiceCompat.KEY_MEDIA_ITEM),
+                BundleCollectionUtil.getParcelable(
+                    resultData, MediaBrowserServiceCompat.KEY_MEDIA_ITEM, Parcelable.class),
                 MediaItem.CREATOR);
       } catch (RuntimeException e) {
         Log.w(TAG, "Failed to retrieve media item from parcelable", e);
@@ -1546,7 +1550,9 @@ public final class MediaBrowserCompat {
           callback.onError(query, extras);
           return;
         }
-        items = resultData.getParcelableArray(MediaBrowserServiceCompat.KEY_SEARCH_RESULTS);
+        items =
+            BundleCollectionUtil.getParcelableArray(
+                resultData, MediaBrowserServiceCompat.KEY_SEARCH_RESULTS, Parcelable.class);
       } catch (RuntimeException e) {
         Log.w(TAG, "Failed to retrieve search results from parcelable", e);
         callback.onError(query, extras);

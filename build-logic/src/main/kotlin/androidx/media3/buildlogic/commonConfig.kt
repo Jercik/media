@@ -29,6 +29,8 @@ import org.gradle.kotlin.dsl.dependencies
 import org.jetbrains.kotlin.gradle.dsl.KotlinAndroidProjectExtension
 
 fun Project.configureCommonConfig(android: CommonExtension, libs: VersionCatalog) {
+  group = "androidx.media3"
+
   android.apply {
     compileSdk = libs.findVersion("compileSdkVersion").get().requiredVersion.toInt()
     compileSdkMinor = libs.findVersion("compileSdkMinorVersion").get().requiredVersion.toInt()
@@ -45,28 +47,6 @@ fun Project.configureCommonConfig(android: CommonExtension, libs: VersionCatalog
     }
 
     lint.checkTestSources = true
-
-    dependencies {
-      // Add the missing annotations to all compile classpaths to satisfy Javac
-      // when it parses Guava and other dependencies, without bundling them in the release.
-      val annotationLibs =
-        listOf(
-          "errorprone-annotations",
-          "checkerframework-qual",
-          "j2objc-annotations", // E.g. j2objc.annotations.ReflectionSupport.Level.FULL
-        )
-
-      for (libName in annotationLibs) {
-        val lib = libs.findLibrary(libName).get()
-        add("compileOnly", lib)
-        add("testCompileOnly", lib)
-        add("androidTestCompileOnly", lib)
-      }
-
-      // TODO: https://github.com/square/okhttp/issues/9084 - Remove once OkHttp publishes Gradle
-      // dependency alignment metadata.
-      components.all<OkHttpVersionAlignmentRule>()
-    }
 
     compileOptions.apply {
       sourceCompatibility = JavaVersion.VERSION_11
@@ -90,14 +70,48 @@ fun Project.configureCommonConfig(android: CommonExtension, libs: VersionCatalog
     }
   }
 
+  dependencies {
+    // Add compile-only dependencies to all compile classpaths without bundling them in releases.
+    val compileOnlyLibs =
+      listOf(
+        // Unexcluded Guava supplies Guava's excluded annotation deps (error_prone_annotations
+        // and j2objc-annotations) at Guava's own versions, plus Media3's Error Prone annotations.
+        "guava",
+        // Media3's Checker Framework annotations (used by nullnessCheck).
+        "checkerframework-qual",
+      )
+
+    for (libName in compileOnlyLibs) {
+      val lib = libs.findLibrary(libName).get()
+      add("compileOnly", lib)
+      add("testCompileOnly", lib)
+      add("androidTestCompileOnly", lib)
+    }
+
+    if (project.name != "test-robolectric-config") {
+      add("testRuntimeOnly", project(":test-robolectric-config"))
+    }
+
+    add("androidTestUtil", libs.findLibrary("androidx-test-orchestrator").get())
+
+    // TODO: https://github.com/square/okhttp/issues/9084 - Remove once OkHttp publishes Gradle
+    // dependency alignment metadata.
+    components.all<OkHttpVersionAlignmentRule>()
+
+    modules {
+      module("org.checkerframework:checker-qual") {
+        replacedBy(
+          "io.github.eisop:checker-qual",
+          "EISOP checker-qual provides the same org.checkerframework.* classes plus EISOP qualifiers.",
+        )
+      }
+    }
+  }
+
   extensions.configure<KotlinAndroidProjectExtension>("kotlin") {
     compilerOptions {
       freeCompilerArgs.add("-Xannotation-default-target=param-property")
       freeCompilerArgs.add("-Xwarning-level=OPT_IN_USAGE:error")
-      // TODO: b/575756481 - Remove once kotlinGradlePlugin is upgraded to 2.3.0+.
-      // play-services-cast-framework 23.0.0 bundles internal .kotlin_module files compiled with
-      // Kotlin 2.4.0 metadata, which is incompatible with Kotlin 2.2.0's metadata version check.
-      freeCompilerArgs.add("-Xskip-metadata-version-check")
     }
   }
 
@@ -116,6 +130,10 @@ fun Project.configureCommonConfig(android: CommonExtension, libs: VersionCatalog
         }
       }
     }
+  }
+
+  if (media3Module?.checkNullness == true) {
+    configureNullnessCheck(android, libs)
   }
 }
 

@@ -18,14 +18,17 @@ package androidx.media3.transformer;
 
 import static android.os.Build.VERSION.SDK_INT;
 import static androidx.media3.common.util.MediaFormatUtil.createMediaFormatFromFormat;
+import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkNotNull;
 import static java.lang.Math.max;
 
 import android.annotation.SuppressLint;
 import android.content.Context;
 import android.graphics.ImageFormat;
+import android.media.ImageReader;
 import android.media.MediaCodec;
 import android.media.MediaCodecInfo.CodecCapabilities;
+import android.media.MediaCodecInfo.CodecProfileLevel;
 import android.media.MediaFormat;
 import android.media.metrics.LogSessionId;
 import android.os.Build;
@@ -34,21 +37,26 @@ import android.view.Surface;
 import androidx.annotation.IntRange;
 import androidx.media3.common.C;
 import androidx.media3.common.ColorInfo;
+import androidx.media3.common.Flags;
 import androidx.media3.common.Format;
 import androidx.media3.common.MimeTypes;
 import androidx.media3.common.util.CodecSpecificDataUtil;
 import androidx.media3.common.util.Log;
 import androidx.media3.common.util.MediaFormatUtil;
 import androidx.media3.common.util.UnstableApi;
+import androidx.media3.common.util.Util;
 import androidx.media3.exoplayer.mediacodec.MediaCodecInfo;
 import androidx.media3.exoplayer.mediacodec.MediaCodecSelector;
 import androidx.media3.exoplayer.mediacodec.MediaCodecUtil;
 import com.google.common.base.Ascii;
+import com.google.common.base.Strings;
 import com.google.common.collect.ImmutableList;
+import com.google.common.primitives.Ints;
 import com.google.errorprone.annotations.CanIgnoreReturnValue;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
+import org.checkerframework.checker.nullness.qual.RequiresNonNull;
 import org.jspecify.annotations.Nullable;
 
 /**
@@ -58,6 +66,9 @@ import org.jspecify.annotations.Nullable;
 public final class DefaultDecoderFactory implements Codec.DecoderFactory {
 
   private static final String TAG = "DefaultDecoderFactory";
+
+  /* package */ static final String KEY_EXYNOS_COMPRESSED_COLOR_FORMAT =
+      "vendor.sec-ext-dec-compressed-color-format.value";
 
   /** Listener for decoder factory events. */
   public interface Listener {
@@ -206,10 +217,15 @@ public final class DefaultDecoderFactory implements Codec.DecoderFactory {
   /**
    * {@inheritDoc}
    *
-   * <p>{@link Format#pixelFormat} is normally {@link Format#NO_VALUE} for encoded video; if the
-   * caller sets it to {@link ImageFormat#YUV_420_888} (for example, when {@code outputSurface} is a
-   * {@link ImageFormat#YUV_420_888} {@link android.media.ImageReader} surface), this method
-   * configures the decoder with {@link CodecCapabilities#COLOR_FormatYUV420Flexible}.
+   * <p>{@link Format#pixelFormat} must be one of:
+   *
+   * <ul>
+   *   <li>{@link Format#NO_VALUE}: Default for encoded video.
+   *   <li>{@link ImageFormat#PRIVATE}: Used for most video decoding to an {@link ImageReader}
+   *       surface. Samsung Bandwidth Compression (SBWC) is disabled on selected Samsung devices.
+   *   <li>{@link ImageFormat#YUV_420_888}: Configures {@link
+   *       CodecCapabilities#COLOR_FormatYUV420Flexible}.
+   * </ul>
    */
   @SuppressLint("InlinedApi")
   @Override
@@ -219,6 +235,12 @@ public final class DefaultDecoderFactory implements Codec.DecoderFactory {
       boolean requestSdrToneMapping,
       @Nullable LogSessionId logSessionId)
       throws ExportException {
+    checkArgument(
+        format.pixelFormat == Format.NO_VALUE
+            || format.pixelFormat == ImageFormat.PRIVATE
+            || format.pixelFormat == ImageFormat.YUV_420_888,
+        "Unsupported pixelFormat: %s",
+        format.pixelFormat);
     if (ColorInfo.isTransferHdr(format.colorInfo)) {
       if (requestSdrToneMapping
           && (SDK_INT < 31
@@ -291,15 +313,7 @@ public final class DefaultDecoderFactory implements Codec.DecoderFactory {
     List<MediaCodecInfo> decoderInfos = ImmutableList.of();
     checkNotNull(format.sampleMimeType);
     try {
-      decoderInfos =
-          MediaCodecUtil.getDecoderInfosSortedByFullFormatSupport(
-              context,
-              MediaCodecUtil.getDecoderInfosSoftMatch(
-                  mediaCodecSelector,
-                  format,
-                  /* requiresSecureDecoder= */ false,
-                  /* requiresTunnelingDecoder= */ false),
-              format);
+      decoderInfos = getDecoderInfosSortedByPreference(context, mediaCodecSelector, format);
     } catch (MediaCodecUtil.DecoderQueryException e) {
       Log.e(TAG, "Error querying decoders", e);
       throw createExportException(format, /* reason= */ "Querying codecs failed");
@@ -320,12 +334,6 @@ public final class DefaultDecoderFactory implements Codec.DecoderFactory {
       }
     }
 
-    // MediaFormat#KEY_COLOR_TRANSFER_REQUEST is available from API 31.
-    if (SDK_INT >= 31 && decoderInfos.get(0).codecMimeType.equals(MimeTypes.VIDEO_DOLBY_VISION)) {
-      // Ignore the dolby vision dynamic metadata.
-      mediaFormat.setInteger(
-          MediaFormat.KEY_COLOR_TRANSFER_REQUEST, MediaFormat.COLOR_TRANSFER_HLG);
-    }
     if (SDK_INT >= 35 && logSessionId != null) {
       TransformerUtil.Api35.setLogSessionIdToMediaCodecFormat(mediaFormat, logSessionId);
     }
@@ -350,12 +358,34 @@ public final class DefaultDecoderFactory implements Codec.DecoderFactory {
       @Nullable Surface outputSurface,
       List<ExportException> codecInitExceptions)
       throws ExportException {
+    boolean hasColorTransferRequest =
+        SDK_INT >= 31 && mediaFormat.containsKey(MediaFormat.KEY_COLOR_TRANSFER_REQUEST);
     for (MediaCodecInfo decoderInfo : decoderInfos) {
       String codecMimeType = decoderInfo.codecMimeType;
       // Does not alter format.sampleMimeType to keep the original MimeType.
       // The MIME type of the selected decoder may differ from Format.sampleMimeType, for example,
       // video/hevc is used instead of video/dolby-vision for some specific DolbyVision videos.
       mediaFormat.setString(MediaFormat.KEY_MIME, codecMimeType);
+      // MediaFormat#KEY_COLOR_TRANSFER_REQUEST is available from API 31.
+      if (SDK_INT >= 31 && !hasColorTransferRequest) {
+        if (codecMimeType.equals(MimeTypes.VIDEO_DOLBY_VISION)) {
+          // Ignore the dolby vision dynamic metadata, unless SDR tone-mapping was requested.
+          mediaFormat.setInteger(
+              MediaFormat.KEY_COLOR_TRANSFER_REQUEST, MediaFormat.COLOR_TRANSFER_HLG);
+        } else {
+          mediaFormat.removeKey(MediaFormat.KEY_COLOR_TRANSFER_REQUEST);
+        }
+      }
+      if (SDK_INT >= 29 && outputSurface != null && format.pixelFormat == ImageFormat.PRIVATE) {
+        if (shouldDisableExynosSbwc(decoderInfo.name)) {
+          // Disable SBWC (Samsung Bandwidth Compression) so Exynos C2 decoders output uncompressed
+          // NV12/P010 HardwareBuffers that the GPU can sample directly without blocking on format
+          // conversion.
+          mediaFormat.setInteger(KEY_EXYNOS_COMPRESSED_COLOR_FORMAT, 0);
+        } else {
+          mediaFormat.removeKey(KEY_EXYNOS_COMPRESSED_COLOR_FORMAT);
+        }
+      }
       if (shouldConfigureOperatingRate) {
         configureOperatingRate(
             mediaFormat, decoderInfo.getMaxSupportedFrameRate(format.width, format.height));
@@ -370,6 +400,59 @@ public final class DefaultDecoderFactory implements Codec.DecoderFactory {
 
     // All codecs failed to be initialized, throw the first codec init error out.
     throw codecInitExceptions.get(0);
+  }
+
+  @RequiresNonNull("#3.sampleMimeType")
+  private static List<MediaCodecInfo> getDecoderInfosSortedByPreference(
+      Context context, MediaCodecSelector mediaCodecSelector, Format format)
+      throws MediaCodecUtil.DecoderQueryException {
+    List<MediaCodecInfo> softMatchDecoders =
+        MediaCodecUtil.getDecoderInfosSoftMatch(
+            mediaCodecSelector,
+            format,
+            /* requiresSecureDecoder= */ false,
+            /* requiresTunnelingDecoder= */ false);
+    if (!shouldPreferBaseLayerDecoderForDolbyVision(format)) {
+      return MediaCodecUtil.getDecoderInfosSortedByFullFormatSupport(
+          context, softMatchDecoders, format);
+    }
+    // Transformer ignores Dolby Vision dynamic metadata and decodes into an offscreen Surface
+    // rather than a Dolby Vision display. Place functionally supported hardware base-layer decoders
+    // (HEVC Main10 for Profile 8, AVC High for Profile 9) ahead of video/dolby-vision decoders
+    // before sorting by full format support to avoid vendor Dolby decoders applying
+    // display-targeted post-processing, while still preferring hardware and resolution-supported
+    // decoders and retaining fallback order.
+    List<MediaCodecInfo> preferredBaseLayerDecoders = new ArrayList<>();
+    List<MediaCodecInfo> remainingDecoders = new ArrayList<>();
+    for (int i = 0; i < softMatchDecoders.size(); i++) {
+      MediaCodecInfo decoderInfo = softMatchDecoders.get(i);
+      if (!decoderInfo.mimeType.equals(MimeTypes.VIDEO_DOLBY_VISION)
+          && decoderInfo.hardwareAccelerated
+          && decoderInfo.isFormatFunctionallySupported(context, format)) {
+        preferredBaseLayerDecoders.add(decoderInfo);
+      } else {
+        remainingDecoders.add(decoderInfo);
+      }
+    }
+    preferredBaseLayerDecoders.addAll(remainingDecoders);
+    return MediaCodecUtil.getDecoderInfosSortedByFullFormatSupport(
+        context, preferredBaseLayerDecoders, format);
+  }
+
+  @SuppressLint("InlinedApi")
+  private static boolean shouldPreferBaseLayerDecoderForDolbyVision(Format format) {
+    if (!Flags.isEnabled(Flags.FLAG_PREFER_DOLBY_VISION_BASE_LAYER_DECODER_IN_TRANSFORMER)
+        || !Objects.equals(format.sampleMimeType, MimeTypes.VIDEO_DOLBY_VISION)) {
+      return false;
+    }
+    @Nullable Pair<Integer, Integer> codecProfileAndLevel =
+        CodecSpecificDataUtil.getCodecProfileAndLevel(format);
+    if (codecProfileAndLevel == null) {
+      return false;
+    }
+    int profile = codecProfileAndLevel.first;
+    return profile == CodecProfileLevel.DolbyVisionProfileDvheSt
+        || profile == CodecProfileLevel.DolbyVisionProfileDvavSe;
   }
 
   private static void configureOperatingRate(MediaFormat mediaFormat, float maxSupportedFrameRate) {
@@ -391,6 +474,25 @@ public final class DefaultDecoderFactory implements Codec.DecoderFactory {
     // KEY_PRIORITY. See b/358519863.
     return SDK_INT >= 31
         && (Build.SOC_MODEL.equals("s5e8835") || Build.SOC_MODEL.equals("SA8155P"));
+  }
+
+  /**
+   * Returns whether Samsung Bandwidth Compression (SBWC) should be disabled when decoding into an
+   * {@link ImageFormat#PRIVATE} {@link ImageReader} surface.
+   */
+  /* package */ static boolean shouldDisableExynosSbwc(String decoderName) {
+    if (SDK_INT < 29 || !decoderName.startsWith("c2.exynos.")) {
+      return false;
+    }
+    // Check ro.vendor.api_level rather than SDK_INT: under vendor freeze, OS upgrades to
+    // Android 16 (SDK_INT 36) keep the older SoC's GPU and Codec2 HAL. Android 16 uses vendor API
+    // level 202504 (Android 15 uses 202404; earlier releases use their SDK level).
+    @Nullable Integer vendorApiLevel =
+        Ints.tryParse(Strings.nullToEmpty(Util.getSystemProperty("ro.vendor.api_level")));
+    if (vendorApiLevel != null && vendorApiLevel > 0) {
+      return vendorApiLevel < 202504;
+    }
+    return SDK_INT < 36;
   }
 
   private static boolean deviceNeedsDisable8kWorkaround(Format format) {

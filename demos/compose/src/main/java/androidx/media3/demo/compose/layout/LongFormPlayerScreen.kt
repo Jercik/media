@@ -49,6 +49,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.rememberBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -75,6 +76,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.min
 import androidx.media3.cast.MediaRouteButton
 import androidx.media3.cast.rememberMediaRouteButtonState
+import androidx.media3.common.AdViewProvider
 import androidx.media3.common.MediaItem
 import androidx.media3.common.Player
 import androidx.media3.common.util.ExperimentalApi
@@ -82,7 +84,6 @@ import androidx.media3.datasource.DataSourceBitmapLoader
 import androidx.media3.demo.compose.R
 import androidx.media3.demo.compose.buttons.CcButton
 import androidx.media3.demo.compose.buttons.FullscreenButton
-import androidx.media3.demo.compose.buttons.LabeledProgressSlider
 import androidx.media3.demo.compose.buttons.SettingsBottomSheet
 import androidx.media3.demo.compose.buttons.SettingsButton
 import androidx.media3.demo.compose.text.CastingOverlay
@@ -96,12 +97,14 @@ import androidx.media3.demo.compose.text.rememberCastState
 import androidx.media3.demo.compose.viewmodel.PlayerLifecycleViewModel
 import androidx.media3.demo.compose.viewmodel.rememberPlayerWithLifecycle
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.ui.compose.AdOverlay
 import androidx.media3.ui.compose.Artwork
 import androidx.media3.ui.compose.material3.Player
 import androidx.media3.ui.compose.material3.PlayerDefaults
 import androidx.media3.ui.compose.material3.buttons.LiveButton
 import androidx.media3.ui.compose.material3.buttons.MuteButton
 import androidx.media3.ui.compose.material3.indicator.DurationText
+import androidx.media3.ui.compose.material3.indicator.ProgressSlider
 import androidx.media3.ui.compose.state.rememberPlayPauseButtonState
 import androidx.media3.ui.compose.state.rememberPlaybackSpeedState
 import androidx.media3.ui.compose.state.rememberPresentationState
@@ -122,8 +125,22 @@ internal fun LongFormPlayerScreen(
   val player by
     rememberPlayerWithLifecycle(playerViewModel, mediaItems, playlistName, useCast = true)
   val localPlayer by playerViewModel.localPlayer.collectAsState()
+  // TODO(b/517461418): Replace showControls/onShowControlsChange with Player-owned control
+  // visibility state once Player gestures are published, and toggle it directly from onAdTapped.
+  var showControls by rememberSaveable { mutableStateOf(true) }
+  DisposableEffect(playerViewModel) {
+    playerViewModel.onAdTapped = { showControls = !showControls }
+    onDispose { playerViewModel.onAdTapped = null }
+  }
   CompositionLocalProvider(LocalContentColor provides MaterialTheme.colorScheme.primary) {
-    LongFormPlayerScreen(player, localPlayer, modifier = modifier.fillMaxSize())
+    LongFormPlayerScreen(
+      player,
+      localPlayer,
+      playerViewModel.adViewProvider,
+      showControls,
+      onShowControlsChange = { showControls = it },
+      modifier = modifier.fillMaxSize(),
+    )
   }
 }
 
@@ -133,6 +150,9 @@ internal fun LongFormPlayerScreen(
 internal fun LongFormPlayerScreen(
   player: Player?,
   localPlayer: ExoPlayer?,
+  adViewProvider: AdViewProvider,
+  showControls: Boolean,
+  onShowControlsChange: (Boolean) -> Unit,
   modifier: Modifier = Modifier,
 ) {
   val scope = rememberCoroutineScope()
@@ -148,7 +168,6 @@ internal fun LongFormPlayerScreen(
   val isRemotePlayback = castState.isRemotePlayback
   val mediaRouteButtonState = rememberMediaRouteButtonState()
 
-  var showControls by rememberSaveable { mutableStateOf(true) }
   var anyPointerDown by remember { mutableStateOf(false) }
   val playPauseButtonState = rememberPlayPauseButtonState(player)
 
@@ -158,7 +177,7 @@ internal fun LongFormPlayerScreen(
     if (!anyPointerDown) {
       hideJobHolder.job = scope.launch {
         delay(CONTROLS_VISIBILITY_TIMEOUT)
-        showControls = false
+        onShowControlsChange(false)
       }
     }
   }
@@ -250,17 +269,17 @@ internal fun LongFormPlayerScreen(
               .playerGestures(
                 onPointerDownChange = { anyPointerDown = it },
                 onPointerMove = {
-                  showControls = true
+                  onShowControlsChange(true)
                   scheduleHideControls()
                 },
-                onToggleControls = { if (!isRemotePlayback) showControls = !showControls },
+                onToggleControls = { if (!isRemotePlayback) onShowControlsChange(!showControls) },
                 playbackSpeedState = playbackSpeedState,
                 seekBackButtonState = rememberSeekBackButtonState(player),
                 seekForwardButtonState = rememberSeekForwardButtonState(player),
                 seekBackActionArea = { offset -> offset.x < size.width / 2 },
                 seekForwardActionArea = { offset -> offset.x >= size.width / 2 },
                 onSeek = {
-                  showControls = false
+                  onShowControlsChange(false)
                   seekOverlayState.show(it)
                 },
                 // Only allow fast-forwarding if we are NOT showing the play button (i.e., we are
@@ -270,18 +289,18 @@ internal fun LongFormPlayerScreen(
                   !playPauseButtonState.showPlay && offset.x >= size.width / 2
                 },
                 onFastForward = {
-                  showControls = false
+                  onShowControlsChange(false)
                   showFastForward = it
                 },
                 onSpacebarRelease = {
                   if (!playPauseButtonState.showPlay) {
                     // Bring up the controls if we are about to pause
-                    showControls = true
+                    onShowControlsChange(true)
                   }
                   playPauseButtonState.onClick()
                 },
                 zoomState = zoomState,
-                onZoomStart = { showControls = false },
+                onZoomStart = { onShowControlsChange(false) },
               ),
           contentScale = zoomState.contentScale,
           alignment = zoomState.alignment,
@@ -337,10 +356,18 @@ internal fun LongFormPlayerScreen(
                 }
               },
               progressSlider = {
+                // TODO(b/542712430): Can't use the default progressSlider, because
+                // ScrubbingModeUtil doesn't recognize a CastPlayer, so pass the local ExoPlayer
+                // during local playback.
                 val sliderPlayer = if (isRemotePlayback) player else localPlayer
-                LabeledProgressSlider(sliderPlayer)
+                ProgressSlider(sliderPlayer)
               },
             )
+          },
+          ads = {
+            if (!isRemotePlayback) {
+              AdOverlay(adViewProvider)
+            }
           },
         )
         SeekOverlay(

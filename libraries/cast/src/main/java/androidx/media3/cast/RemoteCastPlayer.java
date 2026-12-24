@@ -16,6 +16,9 @@
 package androidx.media3.cast;
 
 import static android.os.Build.VERSION.SDK_INT;
+import static androidx.media3.cast.CastOperationOrchestrator.STATE_CHANGE_REASON_APP_OPERATION;
+import static androidx.media3.cast.CastOperationOrchestrator.STATE_CHANGE_REASON_RECEIVER_UPDATE;
+import static androidx.media3.cast.CastOperationOrchestrator.STATE_CHANGE_REASON_RESET;
 import static androidx.media3.cast.CastTrackSelector.TRACK_SELECTION_REQUEST_REASON_INVALIDATION;
 import static androidx.media3.cast.CastTrackSelector.TRACK_SELECTION_REQUEST_REASON_PARAMETER_CHANGE;
 import static androidx.media3.cast.CastTrackSelector.TRACK_SELECTION_REQUEST_REASON_RECEIVER_UPDATE;
@@ -42,6 +45,7 @@ import androidx.annotation.DoNotInline;
 import androidx.annotation.IntRange;
 import androidx.annotation.RequiresApi;
 import androidx.annotation.VisibleForTesting;
+import androidx.media3.cast.CastOperationOrchestrator.StateChangeReason;
 import androidx.media3.cast.CastTrackSelector.CastTrackSelectorRequest;
 import androidx.media3.cast.CastTrackSelector.CastTrackSelectorResult;
 import androidx.media3.cast.CastTrackSelector.TrackSelectionRequestReason;
@@ -69,6 +73,7 @@ import androidx.media3.common.util.Log;
 import androidx.media3.common.util.Size;
 import androidx.media3.common.util.UnstableApi;
 import androidx.media3.common.util.Util;
+import com.google.android.gms.cast.CastDevice;
 import com.google.android.gms.cast.MediaInfo;
 import com.google.android.gms.cast.MediaQueueItem;
 import com.google.android.gms.cast.MediaStatus;
@@ -90,7 +95,7 @@ import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
-import org.checkerframework.checker.nullness.qual.RequiresNonNull;
+import org.checkerframework.checker.nullness.qual.EnsuresNonNullIf;
 import org.jspecify.annotations.Nullable;
 
 /**
@@ -107,7 +112,6 @@ import org.jspecify.annotations.Nullable;
  *
  * <p>Methods should be called on the application's main thread.
  */
-@SuppressWarnings("nullness") // TODO: b/78934030 - Add missing nullness checks to this class.
 @UnstableApi
 public final class RemoteCastPlayer extends BasePlayer {
 
@@ -357,9 +361,9 @@ public final class RemoteCastPlayer extends BasePlayer {
   private final ListenerSet<Listener> listeners;
   private @Nullable SessionAvailabilityListener sessionAvailabilityListener;
   private @Nullable SessionAvailabilityListener internalSessionAvailabilityListener;
+  private boolean suppressSnapshotEventFlush;
 
   // Internal state.
-  private final StateHolder<Boolean> playWhenReady;
   private final StateHolder<Integer> repeatMode;
   private boolean isMuted;
   private boolean isSessionEnding;
@@ -369,8 +373,8 @@ public final class RemoteCastPlayer extends BasePlayer {
   private final StateHolder<PlaybackParameters> playbackParameters;
   private @Nullable CastSession castSession;
   private @Nullable RemoteMediaClient remoteMediaClient;
-  private final CastQueueOrchestrator queueOrchestrator;
-  private QueuedOperation.QueueSnapshot currentQueueSnapshot;
+  private final CastOperationOrchestrator operationOrchestrator;
+  private CastPlayerStateSnapshot currentStateSnapshot;
   private final StateHolder<Tracks> currentTracks;
   private final StateHolder<TrackSelectionParameters> trackSelectionParameters;
   private Commands availableCommands;
@@ -408,38 +412,34 @@ public final class RemoteCastPlayer extends BasePlayer {
       @IntRange(from = 0) long maxSeekToPreviousPositionMs) {
     checkArgument(seekBackIncrementMs > 0 && seekForwardIncrementMs > 0);
     checkArgument(maxSeekToPreviousPositionMs >= 0L);
-    Log.i(
-        TAG,
-        "Init "
-            + Integer.toHexString(System.identityHashCode(this))
-            + " ["
-            + MediaLibraryInfo.VERSION_SLASHY
-            + "] ["
-            + Util.DEVICE_DEBUG_INFO
-            + "] "
-            + Flags.getLogString());
     this.cast = cast;
     this.mediaItemConverter = mediaItemConverter;
     this.trackSelector = trackSelector;
     this.seekBackIncrementMs = seekBackIncrementMs;
     this.seekForwardIncrementMs = seekForwardIncrementMs;
     this.maxSeekToPreviousPositionMs = maxSeekToPreviousPositionMs;
-    queueOrchestrator =
-        new CastQueueOrchestrator(
+    @SuppressWarnings({
+      "nullness:argument",
+      "nullness:methodref.receiver.bound"
+    }) // Using this in constructor.
+    CastOperationOrchestrator operationOrchestrator =
+        new CastOperationOrchestrator(
             () -> PlayerTransferState.fromPlayer(this),
             mediaItemConverter,
-            this::onQueueSnapshotChanged);
-    currentQueueSnapshot = QueuedOperation.QueueSnapshot.EMPTY;
+            this::onStateSnapshotChanged);
+    this.operationOrchestrator = operationOrchestrator;
+    currentStateSnapshot = CastPlayerStateSnapshot.EMPTY;
     period = new Timeline.Period();
     castListener = new CastListener();
     statusListener = new StatusListener();
     mediaQueueCallback = new MediaQueueCallback();
-    listeners =
+    @SuppressWarnings("nullness:argument") // Using this in constructor.
+    ListenerSet<Listener> listeners =
         new ListenerSet<>(
             Looper.getMainLooper(),
             Clock.DEFAULT,
             (listener, flags) -> listener.onEvents(/* player= */ this, new Events(flags)));
-    playWhenReady = new StateHolder<>(false);
+    this.listeners = listeners;
     repeatMode = new StateHolder<>(REPEAT_MODE_OFF);
     deviceVolume = MAX_VOLUME;
     volume = new StateHolder<>(1f);
@@ -455,19 +455,29 @@ public final class RemoteCastPlayer extends BasePlayer {
             .addIf(COMMAND_SET_TRACK_SELECTION_PARAMETERS, trackSelector != null)
             .build();
     trackSelectionParameters = new StateHolder<>(TrackSelectionParameters.DEFAULT);
+    deviceInfo = DEVICE_INFO_REMOTE_EMPTY;
+    api30Impl = SDK_INT >= 30 && context != null ? new Api30Impl(context) : null;
 
+    Log.i(
+        TAG,
+        "Init "
+            + Integer.toHexString(System.identityHashCode(this))
+            + " ["
+            + MediaLibraryInfo.VERSION_SLASHY
+            + "] ["
+            + Util.DEVICE_DEBUG_INFO
+            + "] "
+            + Flags.getLogString());
     if (context != null) {
       cast.ensureInitialized(context);
     }
     cast.addSessionManagerListener(statusListener);
     setCastSession(cast.getCurrentCastSession());
     updateInternalStateAndNotifyIfChanged();
-    if (SDK_INT >= 30 && context != null) {
-      api30Impl = new Api30Impl(context);
+    if (SDK_INT >= 30 && api30Impl != null) {
       api30Impl.initialize();
       deviceInfo = api30Impl.fetchDeviceInfo();
     } else {
-      api30Impl = null;
       deviceInfo = fetchDeviceInfoFallback();
     }
     if (trackSelector != null) {
@@ -501,9 +511,10 @@ public final class RemoteCastPlayer extends BasePlayer {
   @Deprecated
   public @Nullable MediaQueueItem getItem(int periodId) {
     MediaStatus mediaStatus = getMediaStatus();
+    @Nullable Object itemUid = operationOrchestrator.getItemUid(periodId);
     return mediaStatus != null
-            && getCurrentTimeline().getIndexOfPeriod(queueOrchestrator.getItemUid(periodId))
-                != C.INDEX_UNSET
+            && itemUid != null
+            && getCurrentTimeline().getIndexOfPeriod(itemUid) != C.INDEX_UNSET
         ? mediaStatus.getItemById(periodId)
         : null;
   }
@@ -564,6 +575,7 @@ public final class RemoteCastPlayer extends BasePlayer {
     if (!isCastSessionActive() || mediaItems.isEmpty()) {
       return;
     }
+    RemoteMediaClient remoteMediaClient = this.remoteMediaClient;
     if (startIndex == C.INDEX_UNSET) {
       startIndex = getCurrentMediaItemIndex();
       startPositionMs = getCurrentPosition();
@@ -572,7 +584,7 @@ public final class RemoteCastPlayer extends BasePlayer {
     QueuedOperation.SetMediaItemsOperation operation =
         new QueuedOperation.SetMediaItemsOperation(
             ImmutableList.copyOf(mediaItems), newWindowIndex, startPositionMs);
-    queueOrchestrator.enqueue(operation, remoteMediaClient);
+    operationOrchestrator.enqueue(operation, remoteMediaClient);
   }
 
   @Override
@@ -581,7 +593,8 @@ public final class RemoteCastPlayer extends BasePlayer {
     if (!isCastSessionActive() || mediaItems.isEmpty()) {
       return;
     }
-    CastTimeline currentTimeline = currentQueueSnapshot.timeline;
+    RemoteMediaClient remoteMediaClient = this.remoteMediaClient;
+    CastTimeline currentTimeline = currentStateSnapshot.timeline;
     int clampedIndex = min(index, currentTimeline.getWindowCount());
     @Nullable Object insertBeforeUid =
         clampedIndex < currentTimeline.getWindowCount()
@@ -590,7 +603,7 @@ public final class RemoteCastPlayer extends BasePlayer {
     QueuedOperation.AddMediaItemsOperation operation =
         new QueuedOperation.AddMediaItemsOperation(
             insertBeforeUid, ImmutableList.copyOf(mediaItems));
-    queueOrchestrator.enqueue(operation, remoteMediaClient);
+    operationOrchestrator.enqueue(operation, remoteMediaClient);
   }
 
   @Override
@@ -599,7 +612,8 @@ public final class RemoteCastPlayer extends BasePlayer {
     if (!isCastSessionActive()) {
       return;
     }
-    CastTimeline currentTimeline = currentQueueSnapshot.timeline;
+    RemoteMediaClient remoteMediaClient = this.remoteMediaClient;
+    CastTimeline currentTimeline = currentStateSnapshot.timeline;
     int playlistSize = currentTimeline.getWindowCount();
     int resolvedToIndex = min(toIndex, playlistSize);
     int moveCount = resolvedToIndex - fromIndex;
@@ -622,7 +636,7 @@ public final class RemoteCastPlayer extends BasePlayer {
             : null;
     QueuedOperation.MoveMediaItemsOperation operation =
         new QueuedOperation.MoveMediaItemsOperation(uidsToMove, insertBeforeUid);
-    queueOrchestrator.enqueue(operation, remoteMediaClient);
+    operationOrchestrator.enqueue(operation, remoteMediaClient);
   }
 
   @Override
@@ -643,7 +657,8 @@ public final class RemoteCastPlayer extends BasePlayer {
     if (!isCastSessionActive()) {
       return;
     }
-    CastTimeline currentTimeline = currentQueueSnapshot.timeline;
+    RemoteMediaClient remoteMediaClient = this.remoteMediaClient;
+    CastTimeline currentTimeline = currentStateSnapshot.timeline;
     int playlistSize = currentTimeline.getWindowCount();
     int resolvedToIndex = min(toIndex, playlistSize);
     if (fromIndex >= playlistSize || fromIndex == resolvedToIndex) {
@@ -656,7 +671,7 @@ public final class RemoteCastPlayer extends BasePlayer {
     }
     QueuedOperation.RemoveMediaItemsOperation operation =
         new QueuedOperation.RemoveMediaItemsOperation(uidsToRemove);
-    queueOrchestrator.enqueue(operation, remoteMediaClient);
+    operationOrchestrator.enqueue(operation, remoteMediaClient);
   }
 
   @Override
@@ -693,39 +708,14 @@ public final class RemoteCastPlayer extends BasePlayer {
     if (!isCastSessionActive()) {
       return;
     }
-    // We update the local state and send the message to the receiver app, which will cause the
-    // operation to be perceived as synchronous by the user. When the operation reports a result,
-    // the local state will be updated to reflect the state reported by the Cast SDK.
-    setPlayerStateAndNotifyIfChanged(
-        playWhenReady, PLAY_WHEN_READY_CHANGE_REASON_USER_REQUEST, playbackState);
-    listeners.flushEvents();
-    if (getMediaStatus() == null || CastUtils.hasQueueEnded(remoteMediaClient)) {
-      // No media status means that both play and pause will fail, causing playWhenReady to be reset
-      // to true. By not calling play/pause, the playWhenReady state holder remains populated until
-      // either:
-      // - It's overwritten by an eventual media status update.
-      // - It's used to populate autoplay when the client loads media.
-      return;
-    }
-    PendingResult<MediaChannelResult> pendingResult =
-        playWhenReady ? remoteMediaClient.play() : remoteMediaClient.pause();
-    this.playWhenReady.pendingResultCallback =
-        new ResultCallback<MediaChannelResult>() {
-          @Override
-          public void onResult(MediaChannelResult mediaChannelResult) {
-            logOperationFailedIfStatusError("Set playWhenReady", mediaChannelResult);
-            if (remoteMediaClient != null) {
-              updatePlayerStateAndNotifyIfChanged(this);
-              listeners.flushEvents();
-            }
-          }
-        };
-    pendingResult.setResultCallback(this.playWhenReady.pendingResultCallback);
+    RemoteMediaClient remoteMediaClient = this.remoteMediaClient;
+    operationOrchestrator.enqueue(
+        new QueuedOperation.SetPlayWhenReadyOperation(playWhenReady), remoteMediaClient);
   }
 
   @Override
   public boolean getPlayWhenReady() {
-    return playWhenReady.value;
+    return currentStateSnapshot.playWhenReady;
   }
 
   // We still call Listener#onPositionDiscontinuity(@DiscontinuityReason int) for backwards
@@ -747,12 +737,13 @@ public final class RemoteCastPlayer extends BasePlayer {
       return;
     }
     if (isCastSessionActive()) {
+      RemoteMediaClient remoteMediaClient = this.remoteMediaClient;
       boolean isWindowChange = getCurrentMediaItemIndex() != mediaItemIndex;
       Object targetPeriodUid = currentTimeline.getUidOfPeriod(mediaItemIndex);
       PositionInfo oldPosition = getCurrentPositionInfo();
       QueuedOperation.SeekOperation seekOperation =
           new QueuedOperation.SeekOperation(positionMs, targetPeriodUid, isWindowChange);
-      queueOrchestrator.enqueue(seekOperation, remoteMediaClient);
+      operationOrchestrator.enqueue(seekOperation, remoteMediaClient);
       PositionInfo newPosition = getCurrentPositionInfo();
       listeners.queueEvent(
           Player.EVENT_POSITION_DISCONTINUITY,
@@ -777,10 +768,7 @@ public final class RemoteCastPlayer extends BasePlayer {
         }
       }
       if (CastUtils.hasQueueEnded(remoteMediaClient)) {
-        setPlayerStateAndNotifyIfChanged(
-            playWhenReady.value,
-            PLAY_WHEN_READY_CHANGE_REASON_USER_REQUEST,
-            fetchPlaybackState(remoteMediaClient));
+        setPlaybackStateAndNotifyIfChanged(fetchPlaybackState(remoteMediaClient));
       }
       updateAvailableCommandsAndNotifyIfChanged();
     }
@@ -848,6 +836,11 @@ public final class RemoteCastPlayer extends BasePlayer {
                 playbackParameters.speed, MIN_SPEED_SUPPORTED, MAX_SPEED_SUPPORTED));
     setPlaybackParametersAndNotifyIfChanged(actualPlaybackParameters);
     listeners.flushEvents();
+    // Re-check session state in case a listener ended or released the session during flushEvents().
+    if (!isCastSessionActive()) {
+      return;
+    }
+    RemoteMediaClient remoteMediaClient = this.remoteMediaClient;
     if (getMediaStatus() == null || CastUtils.hasQueueEnded(remoteMediaClient)) {
       return;
     }
@@ -858,10 +851,8 @@ public final class RemoteCastPlayer extends BasePlayer {
           @Override
           public void onResult(MediaChannelResult mediaChannelResult) {
             logOperationFailedIfStatusError("Set playback parameters", mediaChannelResult);
-            if (remoteMediaClient != null) {
-              updatePlaybackRateAndNotifyIfChanged(this);
-              listeners.flushEvents();
-            }
+            updatePlaybackRateAndNotifyIfChanged(this);
+            listeners.flushEvents();
           }
         };
     pendingResult.setResultCallback(this.playbackParameters.pendingResultCallback);
@@ -877,6 +868,11 @@ public final class RemoteCastPlayer extends BasePlayer {
     // the local state will be updated to reflect the state reported by the Cast SDK.
     setRepeatModeAndNotifyIfChanged(repeatMode);
     listeners.flushEvents();
+    // Re-check session state in case a listener ended or released the session during flushEvents().
+    if (!isCastSessionActive()) {
+      return;
+    }
+    RemoteMediaClient remoteMediaClient = this.remoteMediaClient;
     if (getMediaStatus() == null || CastUtils.hasQueueEnded(remoteMediaClient)) {
       return;
     }
@@ -887,10 +883,8 @@ public final class RemoteCastPlayer extends BasePlayer {
           @Override
           public void onResult(MediaChannelResult mediaChannelResult) {
             logOperationFailedIfStatusError("Set repeat mode", mediaChannelResult);
-            if (remoteMediaClient != null) {
-              updateRepeatModeAndNotifyIfChanged(this);
-              listeners.flushEvents();
-            }
+            updateRepeatModeAndNotifyIfChanged(this);
+            listeners.flushEvents();
           }
         };
     pendingResult.setResultCallback(this.repeatMode.pendingResultCallback);
@@ -957,7 +951,7 @@ public final class RemoteCastPlayer extends BasePlayer {
 
   @Override
   public Timeline getCurrentTimeline() {
-    return currentQueueSnapshot.timeline;
+    return currentStateSnapshot.timeline;
   }
 
   @Override
@@ -967,7 +961,7 @@ public final class RemoteCastPlayer extends BasePlayer {
 
   @Override
   public int getCurrentMediaItemIndex() {
-    return currentQueueSnapshot.currentWindowIndex;
+    return currentStateSnapshot.currentWindowIndex;
   }
 
   // TODO: Fill the cast timeline information with ProgressListener's duration updates.
@@ -979,11 +973,15 @@ public final class RemoteCastPlayer extends BasePlayer {
 
   @Override
   public long getCurrentPosition() {
-    long maskedPositionMs = currentQueueSnapshot.maskedPositionMs;
+    return getCurrentPosition(/* isEnded= */ playbackState == STATE_ENDED);
+  }
+
+  private long getCurrentPosition(boolean isEnded) {
+    long maskedPositionMs = currentStateSnapshot.maskedPositionMs;
     if (maskedPositionMs != C.TIME_UNSET) {
       return maskedPositionMs;
     }
-    if (playbackState == STATE_ENDED) {
+    if (isEnded) {
       long durationMs = getDuration();
       if (durationMs != C.TIME_UNSET) {
         return durationMs;
@@ -1056,16 +1054,18 @@ public final class RemoteCastPlayer extends BasePlayer {
     volume = RANGE_VOLUME.clamp(volume);
     setVolumeAndNotifyIfChanged(volume);
     listeners.flushEvents();
+    // Re-check session state in case a listener ended or released the session during flushEvents().
+    if (!isCastSessionActive()) {
+      return;
+    }
     PendingResult<MediaChannelResult> pendingResult = remoteMediaClient.setStreamVolume(volume);
     this.volume.pendingResultCallback =
         new ResultCallback<MediaChannelResult>() {
           @Override
           public void onResult(MediaChannelResult result) {
             logOperationFailedIfStatusError("Set volume", result);
-            if (remoteMediaClient != null) {
-              updateVolumeAndNotifyIfChanged(this);
-              listeners.flushEvents();
-            }
+            updateVolumeAndNotifyIfChanged(this);
+            listeners.flushEvents();
           }
         };
     pendingResult.setResultCallback(this.volume.pendingResultCallback);
@@ -1097,6 +1097,11 @@ public final class RemoteCastPlayer extends BasePlayer {
     float newVolume = muted ? 0f : unmuteVolume;
     setVolumeAndNotifyIfChanged(newVolume);
     listeners.flushEvents();
+    // Re-check session state in case a listener ended or released the session during flushEvents().
+    if (!isCastSessionActive()) {
+      return;
+    }
+    RemoteMediaClient remoteMediaClient = this.remoteMediaClient;
     PendingResult<MediaChannelResult> pendingResult = remoteMediaClient.setStreamMute(muted);
     if (!muted) {
       // Always restore stream volume when unmuting to handle both mute() and organic setVolume(0)
@@ -1108,10 +1113,8 @@ public final class RemoteCastPlayer extends BasePlayer {
           @Override
           public void onResult(MediaChannelResult result) {
             logOperationFailedIfStatusError("Set mute", result);
-            if (remoteMediaClient != null) {
-              updateVolumeAndNotifyIfChanged(this);
-              listeners.flushEvents();
-            }
+            updateVolumeAndNotifyIfChanged(this);
+            listeners.flushEvents();
           }
         };
     pendingResult.setResultCallback(this.volume.pendingResultCallback);
@@ -1203,6 +1206,7 @@ public final class RemoteCastPlayer extends BasePlayer {
 
   @Override
   public void setDeviceVolume(@IntRange(from = 0) int volume, @C.VolumeFlags int flags) {
+    @Nullable CastSession castSession = this.castSession;
     if (castSession == null) {
       return;
     }
@@ -1280,29 +1284,45 @@ public final class RemoteCastPlayer extends BasePlayer {
 
   // Internal methods.
 
-  private void onQueueSnapshotChanged(
-      QueuedOperation.QueueSnapshot newSnapshot,
-      @TimelineChangeReason @Nullable Integer timelineChangeReason) {
-    if (timelineChangeReason == null || !isCastSessionActive()) {
-      currentQueueSnapshot = newSnapshot;
+  private void onStateSnapshotChanged(
+      CastPlayerStateSnapshot newSnapshot, @StateChangeReason int reason) {
+    if (reason == STATE_CHANGE_REASON_RESET) {
+      currentStateSnapshot = newSnapshot;
       return;
     }
-    if (timelineChangeReason == Player.TIMELINE_CHANGE_REASON_PLAYLIST_CHANGED
-        && currentQueueSnapshot.timeline.equals(newSnapshot.timeline)) {
-      // Operations that do not modify the timeline (such as seekTo) handle their own position
-      // discontinuity and transition notifications.
-      currentQueueSnapshot = newSnapshot;
+    if (!isCastSessionActive()) {
+      return;
+    }
+    boolean oldPlayWhenReady = currentStateSnapshot.playWhenReady;
+    if (reason == STATE_CHANGE_REASON_APP_OPERATION
+        && currentStateSnapshot.timeline.equals(newSnapshot.timeline)) {
+      // Operations that do not modify the timeline (such as seekTo or setPlayWhenReady) skip
+      // timeline diffing. seekTo handles its own position discontinuity and transition
+      // notifications, while playWhenReady changes notify player state listeners directly.
+      currentStateSnapshot = newSnapshot;
+      if (oldPlayWhenReady != newSnapshot.playWhenReady) {
+        setPlayerStateAndNotifyIfChanged(
+            oldPlayWhenReady,
+            newSnapshot.playWhenReady,
+            PLAY_WHEN_READY_CHANGE_REASON_USER_REQUEST,
+            playbackState);
+        if (!suppressSnapshotEventFlush) {
+          listeners.flushEvents();
+        }
+      }
       return;
     }
     MediaMetadata oldMediaMetadata = mediaMetadata;
-    applyQueueSnapshotAndNotifyTimelineChanges(newSnapshot, timelineChangeReason);
+    applyStateSnapshotAndNotifyChanges(newSnapshot, reason);
     mediaMetadata = getMediaMetadataInternal();
     if (!oldMediaMetadata.equals(mediaMetadata)) {
       listeners.queueEvent(
           Player.EVENT_MEDIA_METADATA_CHANGED,
           listener -> listener.onMediaMetadataChanged(mediaMetadata));
     }
-    listeners.flushEvents();
+    if (!suppressSnapshotEventFlush) {
+      listeners.flushEvents();
+    }
   }
 
   private void updateInternalStateAndNotifyIfChanged() {
@@ -1310,12 +1330,11 @@ public final class RemoteCastPlayer extends BasePlayer {
       // Leave the state of the player as it is when there is no session.
       return;
     }
-    updatePlayerStateAndNotifyIfChanged(/* resultCallback= */ null);
+    updatePlayerStateAndNotifyIfChanged();
     updateDeviceVolumeAndNotifyIfChanged();
     updateRepeatModeAndNotifyIfChanged(/* resultCallback= */ null);
     updateVolumeAndNotifyIfChanged(/* resultCallback= */ null);
     updatePlaybackRateAndNotifyIfChanged(/* resultCallback= */ null);
-    updateTimelineAndNotifyIfChanged();
     updateTracksAndNotifyIfChanged(
         /* resultCallback= */ null, TRACK_SELECTION_REQUEST_REASON_RECEIVER_UPDATE);
     updateAvailableCommandsAndNotifyIfChanged();
@@ -1328,33 +1347,31 @@ public final class RemoteCastPlayer extends BasePlayer {
   }
 
   /**
-   * Updates {@link #playWhenReady} and {@link #playbackState} to match the Cast {@code
-   * remoteMediaClient} state, and notifies listeners of any state changes.
-   *
-   * <p>This method will only update values whose {@link StateHolder#pendingResultCallback} matches
-   * the given {@code resultCallback}.
+   * Updates the timeline, {@code playWhenReady}, and {@link #playbackState} to match the Cast
+   * {@code remoteMediaClient} state, and notifies {@link Player.Listener event listeners} if
+   * required.
    */
-  @RequiresNonNull("remoteMediaClient")
-  private void updatePlayerStateAndNotifyIfChanged(@Nullable ResultCallback<?> resultCallback) {
-    boolean newPlayWhenReadyValue = playWhenReady.value;
-    if (playWhenReady.acceptsUpdate(resultCallback)) {
-      if (!CastUtils.hasQueueEnded(remoteMediaClient) && getMediaStatus() != null) {
-        newPlayWhenReadyValue = !remoteMediaClient.isPaused();
-      }
-      playWhenReady.clearPendingResultCallback();
+  private void updatePlayerStateAndNotifyIfChanged() {
+    if (!isCastSessionActive()) {
+      // We ignore calls when the session is not active.
+      return;
     }
-    @PlayWhenReadyChangeReason
-    int playWhenReadyChangeReason =
-        newPlayWhenReadyValue != playWhenReady.value
-            ? PLAY_WHEN_READY_CHANGE_REASON_REMOTE
-            : PLAY_WHEN_READY_CHANGE_REASON_USER_REQUEST;
-    // We do not mask the playback state, so try setting it regardless of the playWhenReady masking.
-    setPlayerStateAndNotifyIfChanged(
-        newPlayWhenReadyValue, playWhenReadyChangeReason, fetchPlaybackState(remoteMediaClient));
+    RemoteMediaClient remoteMediaClient = this.remoteMediaClient;
+    boolean previousSuppressFlush = suppressSnapshotEventFlush;
+    suppressSnapshotEventFlush = true;
+    try {
+      operationOrchestrator.onReceiverStateUpdated(remoteMediaClient);
+      setPlaybackStateAndNotifyIfChanged(fetchPlaybackState(remoteMediaClient));
+    } finally {
+      suppressSnapshotEventFlush = previousSuppressFlush;
+    }
   }
 
-  @RequiresNonNull("remoteMediaClient")
   private void updatePlaybackRateAndNotifyIfChanged(@Nullable ResultCallback<?> resultCallback) {
+    @Nullable RemoteMediaClient remoteMediaClient = this.remoteMediaClient;
+    if (remoteMediaClient == null) {
+      return;
+    }
     if (playbackParameters.acceptsUpdate(resultCallback)) {
       @Nullable MediaStatus mediaStatus = remoteMediaClient.getMediaStatus();
       if (!CastUtils.hasQueueEnded(remoteMediaClient) && mediaStatus != null) {
@@ -1368,8 +1385,8 @@ public final class RemoteCastPlayer extends BasePlayer {
     }
   }
 
-  @RequiresNonNull("castSession")
   private void updateDeviceVolumeAndNotifyIfChanged() {
+    @Nullable CastSession castSession = this.castSession;
     if (castSession != null) {
       int deviceVolume =
           RANGE_DEVICE_VOLUME.clamp((int) Math.round(castSession.getVolume() * MAX_VOLUME));
@@ -1377,8 +1394,11 @@ public final class RemoteCastPlayer extends BasePlayer {
     }
   }
 
-  @RequiresNonNull("remoteMediaClient")
   private void updateVolumeAndNotifyIfChanged(@Nullable ResultCallback<?> resultCallback) {
+    @Nullable RemoteMediaClient remoteMediaClient = this.remoteMediaClient;
+    if (remoteMediaClient == null) {
+      return;
+    }
     if (volume.acceptsUpdate(resultCallback)) {
       float remoteVolume = RANGE_VOLUME.clamp(fetchVolume(remoteMediaClient));
       setVolumeAndNotifyIfChanged(remoteVolume);
@@ -1386,8 +1406,11 @@ public final class RemoteCastPlayer extends BasePlayer {
     }
   }
 
-  @RequiresNonNull("remoteMediaClient")
   private void updateRepeatModeAndNotifyIfChanged(@Nullable ResultCallback<?> resultCallback) {
+    @Nullable RemoteMediaClient remoteMediaClient = this.remoteMediaClient;
+    if (remoteMediaClient == null) {
+      return;
+    }
     if (repeatMode.acceptsUpdate(resultCallback)) {
       if (!CastUtils.hasQueueEnded(remoteMediaClient) && getMediaStatus() != null) {
         setRepeatModeAndNotifyIfChanged(fetchRepeatMode(remoteMediaClient));
@@ -1396,25 +1419,17 @@ public final class RemoteCastPlayer extends BasePlayer {
     }
   }
 
-  /** Updates the timeline and notifies {@link Player.Listener event listeners} if required. */
-  private void updateTimelineAndNotifyIfChanged() {
-    if (!isCastSessionActive()) {
-      // We ignore calls when the session is not active.
-      return;
-    }
-    queueOrchestrator.onReceiverStateUpdated(remoteMediaClient);
-    updateAvailableCommandsAndNotifyIfChanged();
-  }
-
   /**
-   * Diffs {@code newSnapshot} against {@link #currentQueueSnapshot}, updates {@link
-   * #currentQueueSnapshot}, and queues timeline, discontinuity, and transition events.
+   * Diffs {@code newSnapshot} against {@link #currentStateSnapshot}, updates {@link
+   * #currentStateSnapshot}, and queues timeline, playback-state, discontinuity, and transition
+   * events.
    */
   @SuppressWarnings("deprecation") // Calling deprecated listener method.
-  private void applyQueueSnapshotAndNotifyTimelineChanges(
-      QueuedOperation.QueueSnapshot newSnapshot, @TimelineChangeReason int timelineChangeReason) {
-    Timeline oldTimeline = currentQueueSnapshot.timeline;
-    int oldWindowIndex = currentQueueSnapshot.currentWindowIndex;
+  private void applyStateSnapshotAndNotifyChanges(
+      CastPlayerStateSnapshot newSnapshot, @StateChangeReason int reason) {
+    Timeline oldTimeline = currentStateSnapshot.timeline;
+    int oldWindowIndex = currentStateSnapshot.currentWindowIndex;
+    boolean oldPlayWhenReady = currentStateSnapshot.playWhenReady;
     @Nullable Object oldPeriodUid =
         !oldTimeline.isEmpty()
             ? oldTimeline.getPeriod(oldWindowIndex, period, /* setIds= */ true).uid
@@ -1424,7 +1439,7 @@ public final class RemoteCastPlayer extends BasePlayer {
             && newSnapshot.timeline.getIndexOfPeriod(oldPeriodUid) == C.INDEX_UNSET;
     @Nullable PositionInfo oldPosition = playingPeriodRemoved ? getCurrentPositionInfo() : null;
 
-    currentQueueSnapshot = newSnapshot;
+    currentStateSnapshot = newSnapshot;
 
     Timeline currentTimeline = newSnapshot.timeline;
     int currentWindowIndex = newSnapshot.currentWindowIndex;
@@ -1433,13 +1448,32 @@ public final class RemoteCastPlayer extends BasePlayer {
             ? currentTimeline.getPeriod(currentWindowIndex, period, /* setIds= */ true).uid
             : null;
 
+    @Nullable RemoteMediaClient remoteMediaClient = this.remoteMediaClient;
+    @Player.State int newPlaybackState = playbackState;
+    boolean updateAvailableCommands = false;
+    if (remoteMediaClient != null && CastUtils.hasQueueEnded(remoteMediaClient)) {
+      newPlaybackState = fetchPlaybackState(remoteMediaClient);
+      updateAvailableCommands = true;
+    } else if (currentTimeline.isEmpty()) {
+      newPlaybackState = STATE_IDLE;
+      updateAvailableCommands = playbackState != STATE_IDLE;
+    } else if (reason == STATE_CHANGE_REASON_RECEIVER_UPDATE && remoteMediaClient != null) {
+      newPlaybackState = fetchPlaybackState(remoteMediaClient);
+    }
+
     if (!oldTimeline.equals(currentTimeline)) {
+      @TimelineChangeReason
+      int timelineChangeReason =
+          reason == STATE_CHANGE_REASON_APP_OPERATION
+              ? Player.TIMELINE_CHANGE_REASON_PLAYLIST_CHANGED
+              : Player.TIMELINE_CHANGE_REASON_SOURCE_UPDATE;
       listeners.queueEvent(
           Player.EVENT_TIMELINE_CHANGED,
           listener -> listener.onTimelineChanged(currentTimeline, timelineChangeReason));
 
       if (playingPeriodRemoved && oldPosition != null) {
-        PositionInfo newPosition = getCurrentPositionInfo();
+        PositionInfo newPosition =
+            getCurrentPositionInfo(/* isEnded= */ newPlaybackState == STATE_ENDED);
         listeners.queueEvent(
             Player.EVENT_POSITION_DISCONTINUITY,
             listener -> {
@@ -1459,19 +1493,18 @@ public final class RemoteCastPlayer extends BasePlayer {
                     getCurrentMediaItem(), MEDIA_ITEM_TRANSITION_REASON_PLAYLIST_CHANGED));
       }
     }
-    if (remoteMediaClient != null && CastUtils.hasQueueEnded(remoteMediaClient)) {
-      setPlayerStateAndNotifyIfChanged(
-          playWhenReady.value,
-          PLAY_WHEN_READY_CHANGE_REASON_USER_REQUEST,
-          fetchPlaybackState(remoteMediaClient));
-      updateAvailableCommandsAndNotifyIfChanged();
-    } else if (currentTimeline.isEmpty() && playbackState != STATE_IDLE) {
-      setPlayerStateAndNotifyIfChanged(
-          playWhenReady.value, PLAY_WHEN_READY_CHANGE_REASON_USER_REQUEST, STATE_IDLE);
+    @PlayWhenReadyChangeReason
+    int playWhenReadyChangeReason =
+        reason == STATE_CHANGE_REASON_APP_OPERATION
+            ? PLAY_WHEN_READY_CHANGE_REASON_USER_REQUEST
+            : PLAY_WHEN_READY_CHANGE_REASON_REMOTE;
+    setPlayerStateAndNotifyIfChanged(
+        oldPlayWhenReady, newSnapshot.playWhenReady, playWhenReadyChangeReason, newPlaybackState);
+    if (updateAvailableCommands && !suppressSnapshotEventFlush) {
       updateAvailableCommandsAndNotifyIfChanged();
     }
 
-    if (timelineChangeReason == Player.TIMELINE_CHANGE_REASON_SOURCE_UPDATE
+    if (reason == STATE_CHANGE_REASON_RECEIVER_UPDATE
         && oldPeriodUid != null
         && !playingPeriodRemoved
         && !Objects.equals(oldPeriodUid, currentPeriodUid)) {
@@ -1538,6 +1571,7 @@ public final class RemoteCastPlayer extends BasePlayer {
       // We ignore calls when the session is not active.
       return;
     }
+    RemoteMediaClient remoteMediaClient = this.remoteMediaClient;
     if (currentTracks.acceptsUpdate(resultCallback)) {
       currentTracks.clearPendingResultCallback();
     } else if (selectionRequestReason == TRACK_SELECTION_REQUEST_REASON_RECEIVER_UPDATE) {
@@ -1548,7 +1582,7 @@ public final class RemoteCastPlayer extends BasePlayer {
     @Nullable MediaInfo mediaInfo = mediaStatus != null ? mediaStatus.getMediaInfo() : null;
     @Nullable List<MediaTrack> castMediaTracks =
         mediaInfo != null ? mediaInfo.getMediaTracks() : null;
-    if (castMediaTracks == null || castMediaTracks.isEmpty()) {
+    if (mediaStatus == null || castMediaTracks == null || castMediaTracks.isEmpty()) {
       setTracksAndNotifyIfChanged(Tracks.EMPTY);
       return;
     }
@@ -1599,18 +1633,16 @@ public final class RemoteCastPlayer extends BasePlayer {
     }
     ImmutableSet<TrackGroup> newSelectedTrackGroups = result.selections;
     if (!currentlyActiveTrackGroups.equals(newSelectedTrackGroups)) {
-      currentTracks.pendingResultCallback =
+      ResultCallback<MediaChannelResult> pendingResultCallback =
           new ResultCallback<MediaChannelResult>() {
             @Override
             public void onResult(MediaChannelResult result) {
               logOperationFailedIfStatusError("Set active tracks", result);
-              if (remoteMediaClient != null) {
-                updateTracksAndNotifyIfChanged(
-                    this, TRACK_SELECTION_REQUEST_REASON_RECEIVER_UPDATE);
-                listeners.flushEvents();
-              }
+              updateTracksAndNotifyIfChanged(this, TRACK_SELECTION_REQUEST_REASON_RECEIVER_UPDATE);
+              listeners.flushEvents();
             }
           };
+      currentTracks.pendingResultCallback = pendingResultCallback;
       ArrayList<Long> newActiveTracksIds =
           new ArrayList<>(/* capacity= */ newSelectedTrackGroups.size());
       for (TrackGroup trackGroup : newSelectedTrackGroups) {
@@ -1626,7 +1658,7 @@ public final class RemoteCastPlayer extends BasePlayer {
       }
       remoteMediaClient
           .setActiveMediaTracks(Longs.toArray(newActiveTracksIds))
-          .setResultCallback(currentTracks.pendingResultCallback);
+          .setResultCallback(pendingResultCallback);
     }
 
     Tracks.Group[] tracksGroups = new Tracks.Group[trackGroupList.size()];
@@ -1670,6 +1702,10 @@ public final class RemoteCastPlayer extends BasePlayer {
   }
 
   private PositionInfo getCurrentPositionInfo() {
+    return getCurrentPositionInfo(/* isEnded= */ playbackState == STATE_ENDED);
+  }
+
+  private PositionInfo getCurrentPositionInfo(boolean isEnded) {
     Timeline currentTimeline = getCurrentTimeline();
     @Nullable Object newPeriodUid = null;
     @Nullable Object newWindowUid = null;
@@ -1680,14 +1716,15 @@ public final class RemoteCastPlayer extends BasePlayer {
       newWindowUid = currentTimeline.getWindow(period.windowIndex, window).uid;
       newMediaItem = window.mediaItem;
     }
+    long positionMs = getCurrentPosition(isEnded);
     return new PositionInfo(
         newWindowUid,
         getCurrentMediaItemIndex(),
         newMediaItem,
         newPeriodUid,
         getCurrentPeriodIndex(),
-        getCurrentPosition(),
-        getContentPosition(),
+        positionMs,
+        positionMs,
         /* adGroupIndex= */ C.INDEX_UNSET,
         /* adIndexInAdGroup= */ C.INDEX_UNSET);
   }
@@ -1744,20 +1781,29 @@ public final class RemoteCastPlayer extends BasePlayer {
         listener -> listener.onTrackSelectionParametersChanged(newTrackSelectionParameters));
   }
 
+  private void setPlaybackStateAndNotifyIfChanged(@Player.State int playbackState) {
+    boolean currentPlayWhenReady = currentStateSnapshot.playWhenReady;
+    setPlayerStateAndNotifyIfChanged(
+        /* oldPlayWhenReady= */ currentPlayWhenReady,
+        /* newPlayWhenReady= */ currentPlayWhenReady,
+        /* playWhenReadyChangeReason= */ PLAY_WHEN_READY_CHANGE_REASON_USER_REQUEST,
+        playbackState);
+  }
+
   @SuppressWarnings("deprecation")
   private void setPlayerStateAndNotifyIfChanged(
-      boolean playWhenReady,
+      boolean oldPlayWhenReady,
+      boolean newPlayWhenReady,
       @Player.PlayWhenReadyChangeReason int playWhenReadyChangeReason,
       @Player.State int playbackState) {
-    boolean wasPlaying = this.playbackState == Player.STATE_READY && this.playWhenReady.value;
-    boolean playWhenReadyChanged = this.playWhenReady.value != playWhenReady;
+    boolean wasPlaying = this.playbackState == Player.STATE_READY && oldPlayWhenReady;
+    boolean playWhenReadyChanged = oldPlayWhenReady != newPlayWhenReady;
     boolean playbackStateChanged = this.playbackState != playbackState;
     if (playWhenReadyChanged || playbackStateChanged) {
       this.playbackState = playbackState;
-      this.playWhenReady.value = playWhenReady;
       listeners.queueEvent(
           /* eventFlag= */ C.INDEX_UNSET,
-          listener -> listener.onPlayerStateChanged(playWhenReady, playbackState));
+          listener -> listener.onPlayerStateChanged(newPlayWhenReady, playbackState));
       if (playbackStateChanged) {
         listeners.queueEvent(
             Player.EVENT_PLAYBACK_STATE_CHANGED,
@@ -1766,9 +1812,10 @@ public final class RemoteCastPlayer extends BasePlayer {
       if (playWhenReadyChanged) {
         listeners.queueEvent(
             Player.EVENT_PLAY_WHEN_READY_CHANGED,
-            listener -> listener.onPlayWhenReadyChanged(playWhenReady, playWhenReadyChangeReason));
+            listener ->
+                listener.onPlayWhenReadyChanged(newPlayWhenReady, playWhenReadyChangeReason));
       }
-      boolean isPlaying = playbackState == Player.STATE_READY && playWhenReady;
+      boolean isPlaying = playbackState == Player.STATE_READY && newPlayWhenReady;
       if (wasPlaying != isPlaying) {
         listeners.queueEvent(
             Player.EVENT_IS_PLAYING_CHANGED, listener -> listener.onIsPlayingChanged(isPlaying));
@@ -1854,10 +1901,12 @@ public final class RemoteCastPlayer extends BasePlayer {
   }
 
   private DeviceInfo fetchDeviceInfoFallback() {
-    if (castSession != null && castSession.getCastDevice() != null) {
+    @Nullable CastSession castSession = this.castSession;
+    @Nullable CastDevice castDevice = castSession != null ? castSession.getCastDevice() : null;
+    if (castDevice != null) {
       return new DeviceInfo.Builder(DeviceInfo.PLAYBACK_TYPE_REMOTE)
           .setMaxVolume(MAX_VOLUME)
-          .setRoutingControllerName(castSession.getCastDevice().getFriendlyName())
+          .setRoutingControllerName(castDevice.getFriendlyName())
           .build();
     }
     return DEVICE_INFO_REMOTE_EMPTY;
@@ -1886,19 +1935,19 @@ public final class RemoteCastPlayer extends BasePlayer {
    */
   private void resetMaskingAndCacheState() {
     lastSelectionRequest = null;
-    playWhenReady.clearPendingResultCallback();
     repeatMode.clearPendingResultCallback();
     volume.clearPendingResultCallback();
     playbackParameters.clearPendingResultCallback();
     currentTracks.clearPendingResultCallback();
     trackSelectionParameters.clearPendingResultCallback();
-    queueOrchestrator.reset(/* clearSnapshots= */ remoteMediaClient != null);
+    operationOrchestrator.reset(/* clearSnapshots= */ remoteMediaClient != null);
   }
 
   private @Nullable MediaStatus getMediaStatus() {
     return isCastSessionActive() ? remoteMediaClient.getMediaStatus() : null;
   }
 
+  @EnsuresNonNullIf(expression = "remoteMediaClient", result = true)
   private boolean isCastSessionActive() {
     return remoteMediaClient != null && !isSessionEnding;
   }
@@ -1908,6 +1957,12 @@ public final class RemoteCastPlayer extends BasePlayer {
    * state
    */
   private @Player.State int fetchPlaybackState(RemoteMediaClient remoteMediaClient) {
+    if (getCurrentTimeline().isEmpty()) {
+      // The Player interface requires the state to be idle (or ended) when the timeline is empty.
+      // The Cast SDK can briefly report buffering or playing before the queue is populated or after
+      // it is cleared; stay in STATE_IDLE so listener callbacks match getPlaybackState().
+      return STATE_IDLE;
+    }
     int receiverAppStatus = remoteMediaClient.getPlayerState();
     switch (receiverAppStatus) {
       case MediaStatus.PLAYER_STATE_BUFFERING:
@@ -1919,8 +1974,8 @@ public final class RemoteCastPlayer extends BasePlayer {
       case MediaStatus.PLAYER_STATE_IDLE:
       case MediaStatus.PLAYER_STATE_UNKNOWN:
       default:
-        if (CastUtils.hasQueueEnded(remoteMediaClient) && !getCurrentTimeline().isEmpty()) {
-          return queueOrchestrator.isReloadingFromQueueEnd() ? STATE_BUFFERING : STATE_ENDED;
+        if (CastUtils.hasQueueEnded(remoteMediaClient)) {
+          return operationOrchestrator.isReloadingFromQueueEnd() ? STATE_BUFFERING : STATE_ENDED;
         }
         return STATE_IDLE;
     }
@@ -2006,7 +2061,11 @@ public final class RemoteCastPlayer extends BasePlayer {
 
     @Override
     public void onQueueStatusUpdated() {
-      updateTimelineAndNotifyIfChanged();
+      if (!isCastSessionActive()) {
+        return;
+      }
+      updatePlayerStateAndNotifyIfChanged();
+      updateAvailableCommandsAndNotifyIfChanged();
       listeners.flushEvents();
     }
 
@@ -2049,6 +2108,7 @@ public final class RemoteCastPlayer extends BasePlayer {
               + statusCode
               + ": "
               + CastUtils.getLogString(statusCode));
+      setCastSession(null, SessionAvailabilityListener.SESSION_UNAVAILABLE_REASON_DISCONNECTED);
     }
 
     @Override
@@ -2064,6 +2124,7 @@ public final class RemoteCastPlayer extends BasePlayer {
               + statusCode
               + ": "
               + CastUtils.getLogString(statusCode));
+      setCastSession(null, SessionAvailabilityListener.SESSION_UNAVAILABLE_REASON_DISCONNECTED);
     }
 
     @Override
@@ -2074,6 +2135,7 @@ public final class RemoteCastPlayer extends BasePlayer {
       // setting isSessionEnding = true, and wait for onSessionEnded to call setCastSession(null)
       // with the unselect reason. See [internal: b/479112029] and [internal: b/502159642].
       isSessionEnding = true;
+      operationOrchestrator.reset(/* clearSnapshots= */ false);
     }
 
     @Override
@@ -2245,12 +2307,13 @@ public final class RemoteCastPlayer extends BasePlayer {
     public void mediaQueueChanged() {
       if (getMediaStatus() == null) {
         // When a session disconnects without calling onSessionEnding (for example, when the
-        // receiver app stops), the Cast SDK clears MediaStatus and MediaQueue before firing
-        // onSessionEnded. Ignore this update so the timeline is preserved for transfer to the local
-        // player.
+        // receiver app stops or a connection drops), the Cast SDK clears MediaStatus and MediaQueue
+        // before firing onSessionEnded or onSessionStartFailed. Ignore this update so the timeline
+        // is preserved for transfer to the local player.
         return;
       }
-      updateTimelineAndNotifyIfChanged();
+      updatePlayerStateAndNotifyIfChanged();
+      updateAvailableCommandsAndNotifyIfChanged();
       listeners.flushEvents();
     }
   }
