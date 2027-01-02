@@ -29,6 +29,10 @@ import static androidx.media3.common.util.GlUtil.createTexture;
 import static androidx.media3.common.util.Util.usToMs;
 import static com.google.common.base.Preconditions.checkNotNull;
 import static com.google.common.base.Preconditions.checkState;
+import static com.google.common.util.concurrent.Futures.immediateCancelledFuture;
+import static com.google.common.util.concurrent.Futures.immediateFailedFuture;
+import static com.google.common.util.concurrent.Futures.immediateFuture;
+import static com.google.common.util.concurrent.MoreExecutors.directExecutor;
 import static java.lang.Math.max;
 
 import android.content.Context;
@@ -43,7 +47,6 @@ import android.os.Handler;
 import android.os.Looper;
 import androidx.annotation.CallSuper;
 import androidx.annotation.GuardedBy;
-import androidx.concurrent.futures.CallbackToFutureAdapter;
 import androidx.media3.common.C;
 import androidx.media3.common.Effect;
 import androidx.media3.common.Format;
@@ -95,6 +98,7 @@ import com.google.common.collect.ImmutableList;
 import com.google.common.util.concurrent.ExecutionSequencer;
 import com.google.common.util.concurrent.Futures;
 import com.google.common.util.concurrent.ListenableFuture;
+import com.google.common.util.concurrent.SettableFuture;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.util.List;
@@ -171,6 +175,22 @@ import org.jspecify.annotations.Nullable;
     }
   }
 
+  private static final class ActiveTask {
+    private final int playerGeneration;
+    private final SettableFuture<FrameExtractor.Frame> future;
+
+    private ActiveTask(int playerGeneration, SettableFuture<FrameExtractor.Frame> future) {
+      this.playerGeneration = playerGeneration;
+      this.future = future;
+    }
+  }
+
+  private static final class RequestCancellation {
+    private volatile boolean cancelled;
+    // Accessed only on playerHandler.
+    private @Nullable ActiveTask activeTask;
+  }
+
   private static final Object LOCK = new Object();
 
   // Matches libultrahdr's default max content boost for HLG (hdr_white_nits / kSdrWhiteNits =
@@ -198,13 +218,14 @@ import org.jspecify.annotations.Nullable;
 
   private final ExecutionSequencer executionSequencer;
   private final Handler playerHandler;
-  private final AtomicBoolean extractedFrameNeedsRendering;
-  private final AtomicReference<CallbackToFutureAdapter.@Nullable Completer<FrameExtractor.Frame>>
-      activeTaskCompleter;
+  private final AtomicReference<@Nullable ActiveTask> activeTask;
 
   private @Nullable ExoPlayer player;
+  private int playerGeneration;
+  private AtomicBoolean extractedFrameNeedsRendering;
 
-  private FrameExtractor.@Nullable Frame lastSeekDedupeFrame;
+  private volatile FrameExtractor.@Nullable Frame lastSeekDedupeFrame;
+  private boolean rendererEndedWithoutFrame;
 
   private MediaCodecSelector currentMediaCodecSelector;
 
@@ -220,7 +241,7 @@ import org.jspecify.annotations.Nullable;
     referenceCount = new AtomicInteger(0);
     executionSequencer = ExecutionSequencer.create();
     extractedFrameNeedsRendering = new AtomicBoolean(false);
-    activeTaskCompleter = new AtomicReference<>();
+    activeTask = new AtomicReference<>();
     this.playerHandler = new Handler(Looper.getMainLooper());
     this.currentMediaCodecSelector = MediaCodecSelector.PREFER_SOFTWARE;
     this.extractHdrFrames = false;
@@ -249,18 +270,7 @@ import org.jspecify.annotations.Nullable;
         executionSequencer.submit(
             () -> {
               if (referenceCount.decrementAndGet() == 0) {
-                if (player != null) {
-                  player.release();
-                  player = null;
-                }
-                currentMediaCodecSelector = MediaCodecSelector.PREFER_SOFTWARE;
-                extractHdrFrames = false;
-                enableUltraHdr = false;
-                currentGlObjectsProvider = null;
-                currentMediaSourceFactory = null;
-                currentVideoEffects = ImmutableList.of();
-                lastSeekDedupeFrame = null;
-                thumbnailPresentationTimeMs = C.TIME_UNSET;
+                releasePlayer();
               }
               return null;
             },
@@ -269,8 +279,35 @@ import org.jspecify.annotations.Nullable;
 
   /** Submits a frame extraction task to the sequential queue. */
   /* package */ ListenableFuture<FrameExtractor.Frame> submitTask(FrameExtractionRequest request) {
+    RequestCancellation cancellation = new RequestCancellation();
+    ListenableFuture<FrameExtractor.Frame> outputFuture =
+        submitSequencedTask(request, cancellation);
+
+    outputFuture.addListener(
+        () -> {
+          if (outputFuture.isCancelled()) {
+            cancellation.cancelled = true;
+            playerHandler.post(() -> cancelActiveTask(cancellation));
+          }
+        },
+        directExecutor());
+
+    return outputFuture;
+  }
+
+  /** Gets the decoder counters from the player. */
+  /* package */ ListenableFuture<@Nullable DecoderCounters> getDecoderCounters() {
+    return executionSequencer.<@Nullable DecoderCounters>submit(
+        () -> (player != null) ? player.getVideoDecoderCounters() : null, playerHandler::post);
+  }
+
+  private ListenableFuture<FrameExtractor.Frame> submitSequencedTask(
+      FrameExtractionRequest request, RequestCancellation cancellation) {
     return executionSequencer.submitAsync(
         () -> {
+          if (cancellation.cancelled) {
+            return immediateCancelledFuture();
+          }
           ExoPlayer activePlayer = player;
           boolean mediaItemChanged =
               activePlayer == null || !request.mediaItem.equals(activePlayer.getCurrentMediaItem());
@@ -284,8 +321,11 @@ import org.jspecify.annotations.Nullable;
                   || request.glObjectsProvider != currentGlObjectsProvider
                   || request.mediaSourceFactory != currentMediaSourceFactory;
 
+          ensurePlayerInitialized(request, needsNewPlayer);
+          int currentPlayerGeneration = playerGeneration;
           FrameReader frameReader =
-              new FrameReader(this, request.extractHdrFrames, request.enableUltraHdr);
+              new FrameReader(
+                  this, currentPlayerGeneration, request.extractHdrFrames, request.enableUltraHdr);
           ImmutableList<Effect> videoEffects = buildVideoEffects(request.effects, frameReader);
           // Re-prepare when videoEffects change so same-position requests re-render through the
           // updated effects pipeline instead of returning lastSeekDedupeFrame.
@@ -299,22 +339,25 @@ import org.jspecify.annotations.Nullable;
                 processTask(
                     request.copyWithPositionMs(/* positionMs= */ 0),
                     videoEffects,
-                    needsNewPlayer,
-                    /* needsPrepare= */ true);
+                    /* needsPrepare= */ true,
+                    cancellation);
 
             return Futures.transformAsync(
                 prepareFuture,
                 prepareResult -> {
+                  if (cancellation.cancelled) {
+                    return immediateCancelledFuture();
+                  }
                   long timestampToExtractMs =
                       isThumbnailRequest ? getThumbnailPresentationTimeMs() : request.positionMs;
                   if (prepareResult.presentationTimeMs == timestampToExtractMs) {
-                    return Futures.immediateFuture(prepareResult);
+                    return immediateFuture(prepareResult);
                   } else {
                     return processTask(
                         request.copyWithPositionMs(timestampToExtractMs),
                         videoEffects,
-                        /* needsNewPlayer= */ false,
-                        /* needsPrepare= */ false);
+                        /* needsPrepare= */ false,
+                        cancellation);
                   }
                 },
                 playerHandler::post);
@@ -327,27 +370,24 @@ import org.jspecify.annotations.Nullable;
             return processTask(
                 request.copyWithPositionMs(timestampToExtractMs),
                 videoEffects,
-                needsNewPlayer,
-                needsPrepare);
+                needsPrepare,
+                cancellation);
           }
         },
         playerHandler::post);
   }
 
-  /** Gets the decoder counters from the player. */
-  /* package */ ListenableFuture<@Nullable DecoderCounters> getDecoderCounters() {
-    return CallbackToFutureAdapter.<@Nullable DecoderCounters>getFuture(completer -> {
-      ListenableFuture<Void> unused =
-          executionSequencer.submit(
-              () -> {
-                DecoderCounters counters =
-                    (player != null) ? player.getVideoDecoderCounters() : null;
-                completer.set(counters);
-                return null;
-              },
-              playerHandler::post);
-      return "FrameExtractorInternal.getDecoderCounters";
-    });
+  private void cancelActiveTask(RequestCancellation cancellation) {
+    @Nullable ActiveTask task = cancellation.activeTask;
+    if (task != null && activeTask.compareAndSet(task, null)) {
+      try {
+        // Release the player so any in-flight load, decode, or GL readback is aborted and cannot
+        // interfere with subsequent requests.
+        releasePlayer();
+      } finally {
+        task.future.cancel(/* mayInterruptIfRunning= */ false);
+      }
+    }
   }
 
   private static void assertTracksSupported(Tracks tracks) {
@@ -371,9 +411,12 @@ import org.jspecify.annotations.Nullable;
       }
     }
 
-    if (hasDrmVideoTrack && !hasSelectedClearVideoTrack) {
-      throw new UnsupportedOperationException(
-          "Frame extraction from DRM-protected media is not supported.");
+    if (!hasSelectedClearVideoTrack) {
+      if (hasDrmVideoTrack) {
+        throw new UnsupportedOperationException(
+            "Frame extraction from DRM-protected media is not supported.");
+      }
+      throw new IllegalArgumentException("Media item does not contain any supported video tracks.");
     }
   }
 
@@ -384,20 +427,25 @@ import org.jspecify.annotations.Nullable;
   private ListenableFuture<FrameExtractor.Frame> processTask(
       FrameExtractionRequest request,
       ImmutableList<Effect> videoEffects,
-      boolean needsNewPlayer,
-      boolean needsPrepare) {
-    return CallbackToFutureAdapter.getFuture(completer -> {
-      if (!activeTaskCompleter.compareAndSet(null, completer)) {
-        completer.setException(new IllegalStateException("Another task is already active"));
-        return "FrameExtractorInternal.processTask - conflict";
-      }
+      boolean needsPrepare,
+      RequestCancellation cancellation) {
+    if (cancellation.cancelled) {
+      return immediateCancelledFuture();
+    }
+    SettableFuture<FrameExtractor.Frame> future = SettableFuture.create();
+    ActiveTask task = new ActiveTask(playerGeneration, future);
+    if (!activeTask.compareAndSet(null, task)) {
+      return immediateFailedFuture(new IllegalStateException("Another task is already active"));
+    }
+    cancellation.activeTask = task;
 
-      ensurePlayerInitialized(request, needsNewPlayer);
-
+    boolean scheduled = false;
+    try {
       ExoPlayer player = checkNotNull(this.player);
       if (needsPrepare) {
         currentVideoEffects = videoEffects;
         lastSeekDedupeFrame = null;
+        rendererEndedWithoutFrame = false;
         extractedFrameNeedsRendering.set(true);
         thumbnailPresentationTimeMs = C.TIME_UNSET;
         player.setVideoEffects(videoEffects);
@@ -405,21 +453,97 @@ import org.jspecify.annotations.Nullable;
         player.setSeekParameters(request.seekParameters);
         player.prepare();
       } else {
+        if (lastSeekDedupeFrame != null) {
+          rendererEndedWithoutFrame = false;
+        }
         extractedFrameNeedsRendering.set(false);
         player.setVideoEffects(videoEffects);
         player.setSeekParameters(request.seekParameters);
         player.seekTo(request.positionMs);
       }
-      return "FrameExtractorInternal.processTask - scheduled";
-    });
+      scheduled = true;
+      return future;
+    } finally {
+      if (!scheduled) {
+        activeTask.compareAndSet(task, null);
+      }
+    }
+  }
+
+  private @Nullable ActiveTask takeActiveTask(int expectedPlayerGeneration) {
+    @Nullable ActiveTask task = activeTask.get();
+    if (task != null
+        && task.playerGeneration == expectedPlayerGeneration
+        && activeTask.compareAndSet(task, null)) {
+      return task;
+    }
+    return null;
+  }
+
+  private boolean isActiveTaskForPlayer(int expectedPlayerGeneration) {
+    @Nullable ActiveTask task = activeTask.get();
+    return task != null && task.playerGeneration == expectedPlayerGeneration;
+  }
+
+  private void failActiveTask(int expectedPlayerGeneration, Throwable error) {
+    failActiveTask(
+        expectedPlayerGeneration,
+        error,
+        /* releasePlayer= */ false,
+        /* endedWithoutFrame= */ false);
+  }
+
+  private void failActiveTask(
+      int expectedPlayerGeneration,
+      Throwable error,
+      boolean releasePlayer,
+      boolean endedWithoutFrame) {
+    @Nullable ActiveTask task = takeActiveTask(expectedPlayerGeneration);
+    if (task != null) {
+      try {
+        if (releasePlayer) {
+          releasePlayer();
+        } else {
+          lastSeekDedupeFrame = null;
+          rendererEndedWithoutFrame = endedWithoutFrame;
+        }
+      } finally {
+        task.future.setException(error);
+      }
+    }
+  }
+
+  private void failActiveTaskOnEndOfStream(int expectedPlayerGeneration) {
+    failActiveTask(
+        expectedPlayerGeneration,
+        new IllegalStateException("Reached end of stream without extracting a frame."),
+        /* releasePlayer= */ false,
+        /* endedWithoutFrame= */ true);
+  }
+
+  private void releasePlayer() {
+    if (player != null) {
+      player.release();
+      player = null;
+    }
+    currentMediaCodecSelector = MediaCodecSelector.PREFER_SOFTWARE;
+    extractHdrFrames = false;
+    enableUltraHdr = false;
+    currentGlObjectsProvider = null;
+    currentMediaSourceFactory = null;
+    currentVideoEffects = ImmutableList.of();
+    lastSeekDedupeFrame = null;
+    rendererEndedWithoutFrame = false;
+    thumbnailPresentationTimeMs = C.TIME_UNSET;
   }
 
   private void ensurePlayerInitialized(FrameExtractionRequest request, boolean needsNewPlayer) {
     if (needsNewPlayer) {
-      if (player != null) {
-        player.release();
-      }
+      releasePlayer();
 
+      int generation = ++playerGeneration;
+      AtomicBoolean playerExtractedFrameNeedsRendering = new AtomicBoolean(false);
+      extractedFrameNeedsRendering = playerExtractedFrameNeedsRendering;
       currentMediaCodecSelector = request.mediaCodecSelector;
       extractHdrFrames = request.extractHdrFrames;
       enableUltraHdr = request.enableUltraHdr;
@@ -464,7 +588,8 @@ import org.jspecify.annotations.Nullable;
                             /* toneMapHdrToSdr= */ !request.extractHdrFrames
                                 && !request.enableUltraHdr,
                             request.glObjectsProvider,
-                            extractedFrameNeedsRendering,
+                            playerExtractedFrameNeedsRendering,
+                            generation,
                             this)
                       },
                   mediaSourceFactoryToUse)
@@ -472,7 +597,8 @@ import org.jspecify.annotations.Nullable;
               .setLooper(playerHandler.getLooper())
               .setPriority(C.PRIORITY_PROCESSING_FOREGROUND)
               .build();
-      player.addAnalyticsListener(new PlayerListener(this));
+      player.addAnalyticsListener(
+          new PlayerListener(this, generation, playerExtractedFrameNeedsRendering));
       player.setPlayWhenReady(false);
     }
   }
@@ -500,18 +626,21 @@ import org.jspecify.annotations.Nullable;
 
   private static final class PlayerListener implements AnalyticsListener {
     private final FrameExtractorInternal internal;
+    private final int playerGeneration;
+    private final AtomicBoolean extractedFrameNeedsRendering;
 
-    private PlayerListener(FrameExtractorInternal internal) {
+    private PlayerListener(
+        FrameExtractorInternal internal,
+        int playerGeneration,
+        AtomicBoolean extractedFrameNeedsRendering) {
       this.internal = internal;
+      this.playerGeneration = playerGeneration;
+      this.extractedFrameNeedsRendering = extractedFrameNeedsRendering;
     }
 
     @Override
     public void onPlayerError(EventTime eventTime, PlaybackException error) {
-      CallbackToFutureAdapter.Completer<FrameExtractor.Frame> frameBeingExtractedCompleter =
-          internal.activeTaskCompleter.getAndSet(null);
-      if (frameBeingExtractedCompleter != null) {
-        frameBeingExtractedCompleter.setException(error);
-      }
+      internal.failActiveTask(playerGeneration, error);
     }
 
     @Override
@@ -520,29 +649,35 @@ import org.jspecify.annotations.Nullable;
         // The player enters STATE_BUFFERING at the start of a seek.
         // At the end of a seek, the player enters STATE_READY after the video renderer position
         // has been reset, and the renderer reports that it's ready.
-        if (!internal.extractedFrameNeedsRendering.get()) {
+        if (!extractedFrameNeedsRendering.get()) {
           // If the seek resolves to the current position, the renderer position will not be reset
           // and extractedFrameNeedsRendering remains false. No frames are rendered. Repeat the
           // previously returned frame.
-          CallbackToFutureAdapter.Completer<FrameExtractor.Frame> frameBeingExtractedCompleter =
-              internal.activeTaskCompleter.getAndSet(null);
-          if (frameBeingExtractedCompleter != null) {
+          @Nullable ActiveTask task = internal.takeActiveTask(playerGeneration);
+          if (task != null) {
             if (internal.lastSeekDedupeFrame != null) {
-              frameBeingExtractedCompleter.set(internal.lastSeekDedupeFrame);
+              task.future.set(internal.lastSeekDedupeFrame);
             } else {
-              frameBeingExtractedCompleter.setException(
+              task.future.setException(
                   new IllegalStateException(
-                      "Expected to deduplicate frame, but no previous frame was found."));
+                      internal.rendererEndedWithoutFrame
+                          ? "Reached end of stream without extracting a frame."
+                          : "Expected to deduplicate frame, but no previous frame was found."));
+            }
+          }
+        } else if (internal.isActiveTaskForPlayer(playerGeneration)) {
+          @Nullable ExoPlayer player = internal.player;
+          if (player != null) {
+            Tracks tracks = player.getCurrentTracks();
+            if (!tracks.isTypeSelected(C.TRACK_TYPE_VIDEO)) {
+              // Covers cases where the player reaches STATE_READY with no video track selected
+              // (for example, media items with empty tracks, which are skipped in onTracksChanged).
+              failIfTracksUnsupported(tracks);
             }
           }
         }
       } else if (state == Player.STATE_ENDED) {
-        CallbackToFutureAdapter.Completer<FrameExtractor.Frame> frameBeingExtractedCompleter =
-            internal.activeTaskCompleter.getAndSet(null);
-        if (frameBeingExtractedCompleter != null) {
-          frameBeingExtractedCompleter.setException(
-              new IllegalStateException("Reached end of stream without extracting a frame."));
-        }
+        internal.failActiveTaskOnEndOfStream(playerGeneration);
       }
     }
 
@@ -551,26 +686,40 @@ import org.jspecify.annotations.Nullable;
       if (tracks.isEmpty()) {
         return;
       }
+      failIfTracksUnsupported(tracks);
+    }
+
+    private void failIfTracksUnsupported(Tracks tracks) {
+      if (!internal.isActiveTaskForPlayer(playerGeneration)) {
+        return;
+      }
       try {
         assertTracksSupported(tracks);
       } catch (RuntimeException e) {
-        CallbackToFutureAdapter.Completer<FrameExtractor.Frame> frameBeingExtractedCompleter =
-            internal.activeTaskCompleter.getAndSet(null);
-        if (frameBeingExtractedCompleter != null) {
-          frameBeingExtractedCompleter.setException(e);
-        }
+        // Release the player if the video renderer was enabled (for example, an actively selected
+        // DRM track) so in-flight renderer work cannot race with subsequent requests.
+        internal.failActiveTask(
+            playerGeneration,
+            e,
+            /* releasePlayer= */ tracks.isTypeSelected(C.TRACK_TYPE_VIDEO),
+            /* endedWithoutFrame= */ false);
       }
     }
   }
 
   private static final class FrameReader implements GlEffect {
     private final FrameExtractorInternal internal;
+    private final int playerGeneration;
     private final boolean extractHdrFrames;
     private final boolean enableUltraHdr;
 
     private FrameReader(
-        FrameExtractorInternal internal, boolean extractHdrFrames, boolean enableUltraHdr) {
+        FrameExtractorInternal internal,
+        int playerGeneration,
+        boolean extractHdrFrames,
+        boolean enableUltraHdr) {
       this.internal = internal;
+      this.playerGeneration = playerGeneration;
       this.extractHdrFrames = extractHdrFrames;
       this.enableUltraHdr = enableUltraHdr;
     }
@@ -579,7 +728,7 @@ import org.jspecify.annotations.Nullable;
     public GlShaderProgram toGlShaderProgram(Context context, boolean useHdr)
         throws VideoFrameProcessingException {
       return new FrameReadingGlShaderProgram(
-          context, useHdr, extractHdrFrames, enableUltraHdr, internal);
+          context, useHdr, extractHdrFrames, enableUltraHdr, playerGeneration, internal);
     }
 
     @Override
@@ -591,14 +740,15 @@ import org.jspecify.annotations.Nullable;
         return false;
       }
       FrameReader that = (FrameReader) obj;
-      return extractHdrFrames == that.extractHdrFrames
+      return playerGeneration == that.playerGeneration
+          && extractHdrFrames == that.extractHdrFrames
           && enableUltraHdr == that.enableUltraHdr
           && internal.equals(that.internal);
     }
 
     @Override
     public int hashCode() {
-      return Objects.hash(internal, extractHdrFrames, enableUltraHdr);
+      return Objects.hash(internal, playerGeneration, extractHdrFrames, enableUltraHdr);
     }
   }
 
@@ -608,6 +758,7 @@ import org.jspecify.annotations.Nullable;
     private final boolean extractHdrFrames;
     private final boolean enableUltraHdr;
     private final boolean hdrUses16BitFloat;
+    private final int playerGeneration;
     private final FrameExtractorInternal internal;
 
     /** The visible portion of the frame. */
@@ -634,12 +785,14 @@ import org.jspecify.annotations.Nullable;
         boolean useHdr,
         boolean extractHdrFrames,
         boolean enableUltraHdr,
+        int playerGeneration,
         FrameExtractorInternal internal)
         throws VideoFrameProcessingException {
       super();
       this.useHdr = useHdr;
       this.extractHdrFrames = extractHdrFrames;
       this.enableUltraHdr = enableUltraHdr;
+      this.playerGeneration = playerGeneration;
       this.internal = internal;
       gainmapTextureId = C.INDEX_UNSET;
       downscaledGainmapTextureId = C.INDEX_UNSET;
@@ -685,6 +838,10 @@ import org.jspecify.annotations.Nullable;
     @Override
     public void queueInputFrame(
         GlObjectsProvider glObjectsProvider, GlTextureInfo inputTexture, long presentationTimeUs) {
+      if (!internal.isActiveTaskForPlayer(playerGeneration)) {
+        getInputListener().onInputFrameProcessed(inputTexture);
+        return;
+      }
       ensureConfigured(glObjectsProvider, inputTexture.width, inputTexture.height);
       Bitmap bitmap;
 
@@ -841,12 +998,11 @@ import org.jspecify.annotations.Nullable;
         bitmap.copyPixelsFromBuffer(byteBuffer);
       }
 
-      CallbackToFutureAdapter.Completer<FrameExtractor.Frame> frameBeingExtractedCompleter =
-          internal.activeTaskCompleter.getAndSet(null);
-      if (frameBeingExtractedCompleter != null) {
+      @Nullable ActiveTask task = internal.takeActiveTask(playerGeneration);
+      if (task != null) {
         FrameExtractor.Frame frame = new FrameExtractor.Frame(usToMs(presentationTimeUs), bitmap);
         internal.lastSeekDedupeFrame = frame;
-        frameBeingExtractedCompleter.set(frame);
+        task.future.set(frame);
       }
       // Drop frame: do not call outputListener.onOutputFrameAvailable().
       // Block effects pipeline: do not call inputListener.onReadyToAcceptInputFrame().
@@ -1025,12 +1181,15 @@ import org.jspecify.annotations.Nullable;
 
   /** A custom MediaCodecVideoRenderer that renders only one frame per position reset. */
   private static final class FrameExtractorRenderer extends MediaCodecVideoRenderer {
+    private final Handler playerHandler;
     private final boolean toneMapHdrToSdr;
     private final @Nullable GlObjectsProvider glObjectsProvider;
     private final AtomicBoolean extractedFrameNeedsRendering;
+    private final int playerGeneration;
     private final FrameExtractorInternal internal;
 
     private boolean frameRenderedSinceLastPositionReset;
+    private boolean notifiedEndOfStreamSinceLastPositionReset;
     private List<Effect> effectsFromPlayer;
     private @Nullable Effect rotation;
 
@@ -1042,6 +1201,7 @@ import org.jspecify.annotations.Nullable;
         boolean toneMapHdrToSdr,
         @Nullable GlObjectsProvider glObjectsProvider,
         AtomicBoolean extractedFrameNeedsRendering,
+        int playerGeneration,
         FrameExtractorInternal internal) {
       super(
           new Builder(context)
@@ -1050,9 +1210,11 @@ import org.jspecify.annotations.Nullable;
               .setEventHandler(playerHandler)
               .setEventListener(videoRendererEventListener)
               .setMaxDroppedFramesToNotify(0));
+      this.playerHandler = playerHandler;
       this.toneMapHdrToSdr = toneMapHdrToSdr;
       this.glObjectsProvider = glObjectsProvider;
       this.extractedFrameNeedsRendering = extractedFrameNeedsRendering;
+      this.playerGeneration = playerGeneration;
       this.internal = internal;
       effectsFromPlayer = ImmutableList.of();
     }
@@ -1087,6 +1249,7 @@ import org.jspecify.annotations.Nullable;
         throws ExoPlaybackException {
       super.onStreamChanged(formats, startPositionUs, offsetUs, mediaPeriodId);
       frameRenderedSinceLastPositionReset = false;
+      notifiedEndOfStreamSinceLastPositionReset = false;
       setRotation(null);
 
       for (Format format : formats) {
@@ -1095,8 +1258,12 @@ import org.jspecify.annotations.Nullable;
             @Nullable ThumbnailMetadata thumbnailMetadata =
                 format.metadata.getFirstEntryOfType(ThumbnailMetadata.class);
             if (thumbnailMetadata != null && thumbnailMetadata.presentationTimeUs >= 0) {
-              internal.thumbnailPresentationTimeMs =
-                  Util.usToMs(thumbnailMetadata.presentationTimeUs);
+              long presentationTimeMs = Util.usToMs(thumbnailMetadata.presentationTimeUs);
+              playerHandler.post(() -> {
+                if (internal.player != null && internal.playerGeneration == playerGeneration) {
+                  internal.thumbnailPresentationTimeMs = presentationTimeMs;
+                }
+              });
               break;
             }
           }
@@ -1205,6 +1372,15 @@ import org.jspecify.annotations.Nullable;
     }
 
     @Override
+    protected void renderToEndOfStream() {
+      super.renderToEndOfStream();
+      if (!frameRenderedSinceLastPositionReset && !notifiedEndOfStreamSinceLastPositionReset) {
+        notifiedEndOfStreamSinceLastPositionReset = true;
+        playerHandler.post(() -> internal.failActiveTaskOnEndOfStream(playerGeneration));
+      }
+    }
+
+    @Override
     protected MediaFormat getMediaFormat(
         Format format,
         String codecMimeType,
@@ -1229,6 +1405,7 @@ import org.jspecify.annotations.Nullable;
         long positionUs, boolean joining, boolean sampleStreamIsResetToKeyFrame)
         throws ExoPlaybackException {
       frameRenderedSinceLastPositionReset = false;
+      notifiedEndOfStreamSinceLastPositionReset = false;
       extractedFrameNeedsRendering.set(true);
       super.onPositionReset(positionUs, joining, sampleStreamIsResetToKeyFrame);
     }

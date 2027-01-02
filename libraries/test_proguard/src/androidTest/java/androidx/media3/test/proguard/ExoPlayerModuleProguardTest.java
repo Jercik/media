@@ -78,8 +78,23 @@ public final class ExoPlayerModuleProguardTest {
 
   @Test
   public void defaultRenderersFactory_createLibopusAudioRenderer_succeeds() {
-    ExoPlayerModuleProguard.createLibopusAudioRendererWithDefaultRenderersFactory(
-        ApplicationProvider.getApplicationContext());
+    getInstrumentation()
+        .runOnMainSync(() ->
+            ExoPlayerModuleProguard.createLibopusAudioRendererWithDefaultRenderersFactory(
+                getApplicationContext()));
+  }
+
+  @Test
+  public void defaultRenderersFactory_createLibopusCodecAdapter_succeeds() {
+    getInstrumentation()
+        .runOnMainSync(() -> {
+          try {
+            ExoPlayerModuleProguard.createLibopusCodecAdapterWithDefaultRenderersFactory(
+                getApplicationContext());
+          } catch (Exception e) {
+            throw new RuntimeException(e);
+          }
+        });
   }
 
   @Test
@@ -97,6 +112,12 @@ public final class ExoPlayerModuleProguardTest {
   @Test
   public void defaultRenderersFactory_createMidiRenderer_succeeds() {
     ExoPlayerModuleProguard.createMidiRendererWithDefaultRenderersFactory(
+        ApplicationProvider.getApplicationContext());
+  }
+
+  @Test
+  public void defaultRenderersFactory_createIamfAudioRenderer_succeeds() {
+    ExoPlayerModuleProguard.createIamfAudioRendererWithDefaultRenderersFactory(
         ApplicationProvider.getApplicationContext());
   }
 

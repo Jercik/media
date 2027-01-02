@@ -31,10 +31,10 @@ import androidx.annotation.CheckResult;
 import androidx.annotation.IntDef;
 import androidx.annotation.IntRange;
 import androidx.annotation.VisibleForTesting;
+import androidx.media3.common.util.BundleCollectionUtil;
 import androidx.media3.common.util.UnstableApi;
 import androidx.media3.common.util.Util;
 import com.google.common.math.LongMath;
-import com.google.errorprone.annotations.InlineMe;
 import java.lang.annotation.Documented;
 import java.lang.annotation.Retention;
 import java.lang.annotation.RetentionPolicy;
@@ -254,7 +254,7 @@ public final class AdPlaybackState {
     }
 
     /**
-     * Returns whether this is a is a placeholder ad group.
+     * Returns whether this is a placeholder ad group.
      *
      * @param isServerSideInserted Whether the postroll placeholder must be server-side inserted.
      * @return true only if this ad group has a matching {@link #isServerSideInserted} flag.
@@ -480,6 +480,10 @@ public final class AdPlaybackState {
               : Arrays.copyOf(this.mediaItems, states.length);
       @Nullable String[] ids = Arrays.copyOf(this.ids, states.length);
       ids[index] = adId;
+      @Nullable SkipInfo[] skipInfos =
+          this.skipInfos.length == states.length
+              ? this.skipInfos
+              : copySkipInfosWithSpaceForAdCount(this.skipInfos, states.length);
       return new AdGroup(
           timeUs,
           count,
@@ -619,8 +623,8 @@ public final class AdPlaybackState {
             /* durationsUs= */ new long[0],
             contentResumeOffsetUs,
             isServerSideInserted,
-            ids,
-            skipInfos,
+            /* ids= */ new String[0],
+            /* skipInfos= */ new SkipInfo[0],
             isPlaceholder);
       }
       int count = this.states.length;
@@ -882,16 +886,17 @@ public final class AdPlaybackState {
       long timeUs = bundle.getLong(FIELD_TIME_US);
       int count = bundle.getInt(FIELD_COUNT);
       int originalCount = bundle.getInt(FIELD_ORIGINAL_COUNT);
-      @Nullable ArrayList<@Nullable Uri> uriList = bundle.getParcelableArrayList(FIELD_URIS);
+      @Nullable ArrayList<@Nullable Uri> uriList =
+          BundleCollectionUtil.getParcelableArrayList(bundle, FIELD_URIS, Uri.class);
       @Nullable ArrayList<@Nullable Bundle> mediaItemBundleList =
-          bundle.getParcelableArrayList(FIELD_MEDIA_ITEMS);
+          BundleCollectionUtil.getParcelableArrayList(bundle, FIELD_MEDIA_ITEMS, Bundle.class);
       @AdState int @Nullable [] states = bundle.getIntArray(FIELD_STATES);
       long @Nullable [] durationsUs = bundle.getLongArray(FIELD_DURATIONS_US);
       long contentResumeOffsetUs = bundle.getLong(FIELD_CONTENT_RESUME_OFFSET_US);
       boolean isServerSideInserted = bundle.getBoolean(FIELD_IS_SERVER_SIDE_INSERTED);
       @Nullable ArrayList<String> ids = bundle.getStringArrayList(FIELD_IDS);
       @Nullable ArrayList<@Nullable Bundle> skipInfoBundleList =
-          bundle.getParcelableArrayList(FIELD_SKIP_INFOS);
+          BundleCollectionUtil.getParcelableArrayList(bundle, FIELD_SKIP_INFOS, Bundle.class);
       boolean isPlaceholder = bundle.getBoolean(FIELD_IS_PLACEHOLDER);
       return new AdGroup(
           timeUs,
@@ -1299,16 +1304,6 @@ public final class AdPlaybackState {
   }
 
   /**
-   * @deprecated Use {@link #withAvailableAdMediaItem} instead.
-   */
-  @Deprecated
-  @CheckResult
-  public AdPlaybackState withAvailableAdUri(
-      @IntRange(from = 0) int adGroupIndex, @IntRange(from = 0) int adIndexInAdGroup, Uri uri) {
-    return withAvailableAdMediaItem(adGroupIndex, adIndexInAdGroup, MediaItem.fromUri(uri));
-  }
-
-  /**
    * Returns an instance with the specified ad {@link MediaItem} and the ad marked as {@linkplain
    * #AD_STATE_AVAILABLE available}.
    *
@@ -1654,16 +1649,6 @@ public final class AdPlaybackState {
   }
 
   /**
-   * @deprecated Use {@link #withLivePostrollPlaceholderAppended(boolean)} and pass {@code true}
-   *     instead.
-   */
-  @InlineMe(replacement = "this.withLivePostrollPlaceholderAppended(true)")
-  @Deprecated
-  public AdPlaybackState withLivePostrollPlaceholderAppended() {
-    return withLivePostrollPlaceholderAppended(/* isServerSideInserted= */ true);
-  }
-
-  /**
    * Appends a live postroll placeholder ad group to the ad playback state.
    *
    * <p>Adding such a placeholder is only required for periods of live streams. A player is not
@@ -1934,7 +1919,8 @@ public final class AdPlaybackState {
    * @param interfaceVersion The {@link MediaLibraryInfo#INTERFACE_VERSION} of the sending process.
    */
   public static AdPlaybackState fromBundle(Bundle bundle, int interfaceVersion) {
-    @Nullable ArrayList<Bundle> adGroupBundleList = bundle.getParcelableArrayList(FIELD_AD_GROUPS);
+    @Nullable ArrayList<Bundle> adGroupBundleList =
+        BundleCollectionUtil.getParcelableArrayList(bundle, FIELD_AD_GROUPS, Bundle.class);
     AdGroup @Nullable [] adGroups;
     if (adGroupBundleList == null) {
       adGroups = new AdGroup[0];

@@ -64,6 +64,7 @@ import androidx.test.core.app.ApplicationProvider;
 import androidx.test.ext.junit.runners.AndroidJUnit4;
 import com.google.common.base.Defaults;
 import com.google.common.collect.ImmutableList;
+import com.google.common.util.concurrent.ListenableFuture;
 import java.io.IOException;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
@@ -304,6 +305,41 @@ public final class AdPlaybackTrackerSessionLifecycleTest {
       shadowOf(otherThread.getLooper()).idle();
       otherThread.quit();
     }
+  }
+
+  @Test
+  public void setPlayer_withoutTimelineCommand_throwsAndKeepsPreviousPlayer() throws Exception {
+    startPlayingFirstAd();
+    FakePlayer playerWithoutTimelineCommand = new FakePlayer();
+    playerWithoutTimelineCommand.removeCommands(Player.COMMAND_GET_TIMELINE);
+
+    IllegalArgumentException exception =
+        assertThrows(
+            IllegalArgumentException.class,
+            () -> adPlaybackTracker.setPlayer(playerWithoutTimelineCommand));
+
+    assertThat(exception).hasMessageThat().contains("COMMAND_GET_TIMELINE");
+    assertThat(adPlaybackTracker.getPlayer()).isSameInstanceAs(player);
+    verify(mockSdkBridge, never()).onAdGroupEnded(eq(ADS_ID), anyInt());
+    verify(mockSdkBridge, never()).onPlayerChanged(playerWithoutTimelineCommand);
+  }
+
+  @Test
+  public void setPlayer_withoutCurrentMediaItemCommand_throwsAndKeepsPreviousPlayer()
+      throws Exception {
+    startPlayingFirstAd();
+    FakePlayer playerWithoutCurrentMediaItemCommand = new FakePlayer();
+    playerWithoutCurrentMediaItemCommand.removeCommands(Player.COMMAND_GET_CURRENT_MEDIA_ITEM);
+
+    IllegalArgumentException exception =
+        assertThrows(
+            IllegalArgumentException.class,
+            () -> adPlaybackTracker.setPlayer(playerWithoutCurrentMediaItemCommand));
+
+    assertThat(exception).hasMessageThat().contains("COMMAND_GET_CURRENT_MEDIA_ITEM");
+    assertThat(adPlaybackTracker.getPlayer()).isSameInstanceAs(player);
+    verify(mockSdkBridge, never()).onAdGroupEnded(eq(ADS_ID), anyInt());
+    verify(mockSdkBridge, never()).onPlayerChanged(playerWithoutCurrentMediaItemCommand);
   }
 
   @Test
@@ -802,7 +838,7 @@ public final class AdPlaybackTrackerSessionLifecycleTest {
   }
 
   @Test
-  public void allPublicMethods_afterRelease_throwIllegalStateExceptionOrNoOp() {
+  public void allPublicMethods_afterRelease_throwIllegalStateExceptionOrNoOp() throws Exception {
     AdPlaybackTracker.SdkBridge standaloneBridge = mock(AdPlaybackTracker.SdkBridge.class);
     standaloneTracker = new AdPlaybackTracker(standaloneBridge);
     standaloneTracker.release();
@@ -833,13 +869,19 @@ public final class AdPlaybackTrackerSessionLifecycleTest {
         () -> standaloneTracker.skipAdGroup(ADS_ID, /* adGroupIndex= */ 0));
 
     // Late AdsMediaSource callbacks after release() are handled gracefully without throwing:
-    // startSession publishes an empty AdPlaybackState so playback can proceed without ads.
+    // resolveContentMediaItem returns an immediate future with originalMediaItem, and startSession
+    // publishes an empty AdPlaybackState so playback can proceed without ads.
+    MediaItem originalMediaItem = createContentMediaItem(ADS_ID);
+    ListenableFuture<MediaItem> resolutionFuture =
+        standaloneTracker.resolveContentMediaItem(ADS_ID, originalMediaItem, adViewProvider);
+    assertThat(resolutionFuture.isDone()).isTrue();
+    assertThat(resolutionFuture.get()).isSameInstanceAs(originalMediaItem);
     AdsLoader.EventListener mockEventListener = mock(AdsLoader.EventListener.class);
     AdPlaybackState stateWithAd =
         new AdPlaybackState(ADS_ID, /* adGroupTimesUs...= */ 0L)
             .withAdCount(/* adGroupIndex= */ 0, /* adCount= */ 1);
     standaloneTracker.startSession(
-        createContentMediaItem(ADS_ID), adViewProvider, mockEventListener, stateWithAd);
+        originalMediaItem, adViewProvider, mockEventListener, stateWithAd);
     verify(mockEventListener).onAdPlaybackState(new AdPlaybackState(ADS_ID));
     assertThat(standaloneTracker.stopSession(ADS_ID)).isNull();
     standaloneTracker.handlePrepareComplete(
@@ -1569,6 +1611,28 @@ public final class AdPlaybackTrackerSessionLifecycleTest {
     } finally {
       trackerThread.quit();
     }
+  }
+
+  private void startPlayingFirstAd() throws Exception {
+    Timeline contentTimeline = createVodContentTimeline();
+    AdPlaybackState initialState =
+        new AdPlaybackState(ADS_ID, /* adGroupTimesUs...= */ 0L)
+            .withAdCount(/* adGroupIndex= */ 0, /* adCount= */ 1)
+            .withAvailableAdMediaItem(
+                /* adGroupIndex= */ 0, /* adIndexInAdGroup= */ 0, AD_MEDIA_ITEM_0);
+    fakeAdsLoader.setInitialAdPlaybackState(ADS_ID, initialState);
+    AdsMediaSource adsMediaSource =
+        createAdsMediaSource(
+            contentTimeline,
+            createDefaultAdMediaSourceFactory(),
+            fakeAdsLoader,
+            adViewProvider,
+            ADS_ID);
+    player.setMediaSource(adsMediaSource);
+    player.prepare();
+    player.play();
+    advance(player).untilPlayingAd(/* adGroupIndex= */ 0, /* adIndexInAdGroup= */ 0);
+    advance(player).untilState(Player.STATE_READY);
   }
 
   private static Tracks createTracksWithAudioSelected(boolean audioSelected) {

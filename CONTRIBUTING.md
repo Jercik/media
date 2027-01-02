@@ -38,6 +38,22 @@ you made on top of `main` using
 $ git diff -U0 main... | google-java-format-diff.py -p1 -i
 ```
 
+### Nullness checks
+
+Java library modules use
+[JSpecify `@Nullable`](https://jspecify.dev/docs/api/org/jspecify/annotations/Nullable.html)
+annotations (with `@NullMarked` packages) and are verified with the
+[EISOP Checker Framework](https://eisop.github.io/) nullness checker. You can
+run nullness checks with Gradle before opening a PR:
+
+```shell
+# Single module (e.g. ExoPlayer)
+$ ./gradlew :lib-exoplayer:nullnessCheck
+
+# All enabled modules
+$ ./gradlew nullnessCheck
+```
+
 ### Push access to PR branches
 
 Please ensure maintainers of this repository have push access to your PR branch
@@ -55,6 +71,11 @@ organization-owned fork we will ask you to open a new one from an
 individual-owned fork. If this isn't possible we can still merge the PR, but it
 will result in an 'evil' merge because the changes and fixes we make during
 internal review will be part of the merge commit.
+
+### Release notes
+
+Do not edit `RELEASENOTES.md` in pull requests. Maintainers compile release
+notes when cutting a release based on the PR description and merged changes.
 
 ## Contributor license agreement
 

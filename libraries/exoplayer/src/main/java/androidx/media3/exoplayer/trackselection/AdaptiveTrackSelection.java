@@ -32,6 +32,7 @@ import androidx.media3.exoplayer.source.MediaSource.MediaPeriodId;
 import androidx.media3.exoplayer.source.chunk.MediaChunk;
 import androidx.media3.exoplayer.source.chunk.MediaChunkIterator;
 import androidx.media3.exoplayer.upstream.BandwidthMeter;
+import androidx.media3.exoplayer.upstream.DefaultBandwidthMeter;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.Iterables;
 import com.google.common.collect.Multimap;
@@ -734,7 +735,8 @@ public class AdaptiveTrackSelection extends BaseTrackSelection {
 
   /**
    * Returns a best estimate of the duration of the next chunk, in microseconds, or {@link
-   * C#TIME_UNSET} if an estimate could not be determined.
+   * C#TIME_UNSET} if an estimate could not be determined. May return a non-positive value if the
+   * next chunk has an unknown or invalid duration (e.g., an LL-HLS preload hint with duration 0).
    */
   private long getNextChunkDurationUs(
       MediaChunkIterator[] mediaChunkIterators, List<? extends MediaChunk> queue) {
@@ -757,7 +759,9 @@ public class AdaptiveTrackSelection extends BaseTrackSelection {
 
   /**
    * Returns the duration of the last chunk in the queue, in microseconds, or {@link C#TIME_UNSET}
-   * if the queue is empty or if the last chunk has an undefined start or end time.
+   * if the queue is empty or if the last chunk has an undefined start or end time. May return a
+   * non-positive value if the last chunk has an unknown or invalid duration (e.g., an LL-HLS
+   * preload hint with duration 0).
    */
   private long getLastChunkDurationUs(List<? extends MediaChunk> queue) {
     if (queue.isEmpty()) {
@@ -791,9 +795,17 @@ public class AdaptiveTrackSelection extends BaseTrackSelection {
 
   private long getTotalAllocatableBandwidth(long chunkDurationUs) {
     latestBitrateEstimate = bandwidthMeter.getBitrateEstimate();
-    long cautiousBandwidthEstimate = (long) (latestBitrateEstimate * bandwidthFraction);
+    long bitrateEstimate =
+        latestBitrateEstimate == C.RATE_UNSET_INT
+            ? DefaultBandwidthMeter.DEFAULT_INITIAL_BITRATE_ESTIMATE
+            : latestBitrateEstimate;
+    long cautiousBandwidthEstimate = (long) (bitrateEstimate * bandwidthFraction);
     long timeToFirstByteEstimateUs = bandwidthMeter.getTimeToFirstByteEstimateUs();
-    if (timeToFirstByteEstimateUs == C.TIME_UNSET || chunkDurationUs == C.TIME_UNSET) {
+    if (timeToFirstByteEstimateUs == C.TIME_UNSET
+        || chunkDurationUs == C.TIME_UNSET
+        || chunkDurationUs <= 0) {
+      // Skip TTFB adjustment if chunk duration is unknown or non-positive (e.g., LL-HLS preload
+      // hints with zero duration) to avoid dividing by zero (0/0 yields NaN and a zero budget).
       return (long) (cautiousBandwidthEstimate / playbackSpeed);
     }
     float availableTimeToLoadUs =

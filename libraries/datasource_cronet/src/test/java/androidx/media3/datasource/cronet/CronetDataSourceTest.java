@@ -19,6 +19,7 @@ import static com.google.common.truth.Truth.assertThat;
 import static java.lang.Math.min;
 import static java.util.concurrent.TimeUnit.SECONDS;
 import static org.chromium.net.NetworkException.ERROR_HOSTNAME_NOT_RESOLVED;
+import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.fail;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
@@ -36,6 +37,8 @@ import android.net.Uri;
 import android.os.ConditionVariable;
 import android.os.SystemClock;
 import androidx.media3.common.C;
+import androidx.media3.common.Flags;
+import androidx.media3.common.PlaybackException;
 import androidx.media3.common.util.Util;
 import androidx.media3.datasource.DataSpec;
 import androidx.media3.datasource.DefaultHttpDataSource;
@@ -44,18 +47,23 @@ import androidx.media3.datasource.HttpDataSource.HttpDataSourceException;
 import androidx.media3.datasource.HttpDataSource.InvalidResponseCodeException;
 import androidx.media3.datasource.TransferListener;
 import androidx.media3.datasource.cronet.CronetDataSource.UrlRequestCallback;
+import androidx.media3.test.utils.Media3FlagsRule;
 import androidx.test.ext.junit.runners.AndroidJUnit4;
 import java.io.IOException;
 import java.io.InterruptedIOException;
+import java.net.CookieHandler;
+import java.net.ProtocolException;
 import java.net.SocketTimeoutException;
 import java.net.UnknownHostException;
 import java.nio.ByteBuffer;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Queue;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
@@ -96,6 +104,7 @@ public final class CronetDataSourceTest {
   private static final int TEST_INVALID_CONNECTION_STATUS = -1;
 
   @Rule public final MockitoRule mockito = MockitoJUnit.rule();
+  @Rule public final Media3FlagsRule flagsRule = new Media3FlagsRule(this);
 
   private DataSpec testDataSpec;
   private DataSpec testPostDataSpec;
@@ -236,19 +245,17 @@ public final class CronetDataSourceTest {
     // Prepare a mock UrlRequest to be used in the second open() call.
     final UrlRequest mockUrlRequest2 = mock(UrlRequest.class);
     when(mockUrlRequestBuilder.build()).thenReturn(mockUrlRequest2);
-    doAnswer(
-            invocation -> {
-              // Invoke the callback for the previous request.
-              previousRequestCallback.onFailed(
-                  mockUrlRequest,
-                  testUrlResponseInfo,
-                  createNetworkException(
-                      /* errorCode= */ Integer.MAX_VALUE,
-                      /* cause= */ new IllegalArgumentException()));
-              dataSourceUnderTest.currentUrlRequestCallback.onResponseStarted(
-                  mockUrlRequest2, testUrlResponseInfo);
-              return null;
-            })
+    doAnswer(invocation -> {
+          // Invoke the callback for the previous request.
+          previousRequestCallback.onFailed(
+              mockUrlRequest,
+              testUrlResponseInfo,
+              createNetworkException(
+                  /* errorCode= */ Integer.MAX_VALUE, /* cause= */ new IllegalArgumentException()));
+          dataSourceUnderTest.currentUrlRequestCallback.onResponseStarted(
+              mockUrlRequest2, testUrlResponseInfo);
+          return null;
+        })
         .when(mockUrlRequest2)
         .start();
     dataSourceUnderTest.open(testDataSpec);
@@ -278,13 +285,12 @@ public final class CronetDataSourceTest {
   @Test
   public void requestHeadersSet() throws HttpDataSourceException {
     Map<String, String> headersSet = new HashMap<>();
-    doAnswer(
-            invocation -> {
-              String key = invocation.getArgument(0);
-              String value = invocation.getArgument(1);
-              headersSet.put(key, value);
-              return null;
-            })
+    doAnswer(invocation -> {
+          String key = invocation.getArgument(0);
+          String value = invocation.getArgument(1);
+          headersSet.put(key, value);
+          return null;
+        })
         .when(mockUrlRequestBuilder)
         .addHeader(ArgumentMatchers.anyString(), ArgumentMatchers.anyString());
 
@@ -412,6 +418,63 @@ public final class CronetDataSourceTest {
   }
 
   @Test
+  public void open_invalidResponseCodeWithBodyAtLimit_preservesFullBody() {
+    mockResponseStartSuccess();
+    mockReadSuccess(/* position= */ 0, /* length= */ 64 * 1024);
+    testUrlResponseInfo = createUrlResponseInfo(/* statusCode= */ 500);
+
+    InvalidResponseCodeException exception =
+        assertThrows(
+            InvalidResponseCodeException.class, () -> dataSourceUnderTest.open(testDataSpec));
+
+    assertThat(exception.responseCode).isEqualTo(500);
+    assertThat(exception.responseBody).isEqualTo(buildTestDataArray(0, 64 * 1024));
+    verify(mockUrlRequest, never()).cancel();
+    verify(mockTransferListener, never())
+        .onTransferStart(dataSourceUnderTest, testDataSpec, /* isNetwork= */ true);
+  }
+
+  @Test
+  public void open_invalidResponseCodeWithBodyOverLimit_truncatesToLimit() {
+    mockResponseStartSuccess();
+    mockReadSuccess(/* position= */ 0, /* length= */ 65 * 1024);
+    testUrlResponseInfo = createUrlResponseInfo(/* statusCode= */ 500);
+
+    InvalidResponseCodeException exception =
+        assertThrows(
+            InvalidResponseCodeException.class, () -> dataSourceUnderTest.open(testDataSpec));
+
+    assertThat(exception.responseCode).isEqualTo(500);
+    assertThat(exception.responseBody).isEqualTo(buildTestDataArray(0, 64 * 1024));
+    verify(mockUrlRequest, times(2)).read(any(ByteBuffer.class));
+    verify(mockUrlRequest, never()).cancel();
+    verify(mockTransferListener, never())
+        .onTransferStart(dataSourceUnderTest, testDataSpec, /* isNetwork= */ true);
+  }
+
+  @Test
+  public void open_invalidResponseCodeWithBodyOverLimitAndLargeReadBuffer_truncatesToLimit() {
+    dataSourceUnderTest =
+        (CronetDataSource)
+            createCronetDataSourceFactory().setReadBufferSize(128 * 1024).createDataSource();
+    dataSourceUnderTest.addTransferListener(mockTransferListener);
+    mockResponseStartSuccess();
+    mockReadSuccess(/* position= */ 0, /* length= */ 65 * 1024);
+    testUrlResponseInfo = createUrlResponseInfo(/* statusCode= */ 500);
+
+    InvalidResponseCodeException exception =
+        assertThrows(
+            InvalidResponseCodeException.class, () -> dataSourceUnderTest.open(testDataSpec));
+
+    assertThat(exception.responseCode).isEqualTo(500);
+    assertThat(exception.responseBody).isEqualTo(buildTestDataArray(0, 64 * 1024));
+    verify(mockUrlRequest).read(any(ByteBuffer.class));
+    verify(mockUrlRequest, never()).cancel();
+    verify(mockTransferListener, never())
+        .onTransferStart(dataSourceUnderTest, testDataSpec, /* isNetwork= */ true);
+  }
+
+  @Test
   public void
       requestOpen_withNon2xxResponseCode_andRequestBodyReadFailure_throwsInvalidResponseCodeExceptionWithoutBody()
           throws Exception {
@@ -526,8 +589,9 @@ public final class CronetDataSourceTest {
 
   @Test
   public void secondRequestNoContentLength() throws HttpDataSourceException {
-    mockResponseStartSuccess();
     testResponseHeader.put("Content-Length", Long.toString(1L));
+    testUrlResponseInfo = createUrlResponseInfo(/* statusCode= */ 200);
+    mockResponseStartSuccess();
     mockReadSuccess(0, 16);
 
     // First request.
@@ -537,6 +601,7 @@ public final class CronetDataSourceTest {
     dataSourceUnderTest.close();
 
     testResponseHeader.remove("Content-Length");
+    testUrlResponseInfo = createUrlResponseInfo(/* statusCode= */ 200);
     mockReadSuccess(0, 16);
 
     // Second request.
@@ -801,8 +866,9 @@ public final class CronetDataSourceTest {
 
   @Test
   public void secondRequestNoContentLengthReadByteBuffer() throws HttpDataSourceException {
-    mockResponseStartSuccess();
     testResponseHeader.put("Content-Length", Long.toString(1L));
+    testUrlResponseInfo = createUrlResponseInfo(/* statusCode= */ 200);
+    mockResponseStartSuccess();
     mockReadSuccess(0, 16);
 
     // First request.
@@ -812,6 +878,7 @@ public final class CronetDataSourceTest {
     dataSourceUnderTest.close();
 
     testResponseHeader.remove("Content-Length");
+    testUrlResponseInfo = createUrlResponseInfo(/* statusCode= */ 200);
     mockReadSuccess(0, 16);
 
     // Second request.
@@ -1568,6 +1635,628 @@ public final class CronetDataSourceTest {
     assertThat(dataSourceUnderTest).isInstanceOf(DefaultHttpDataSource.class);
   }
 
+  @SuppressWarnings("deprecation") // Tests deprecated fallback functionality.
+  @Test
+  public void factory_noCronetFallback_delegatesReuseRedirect() throws Exception {
+    mockWebServer = new MockWebServer();
+    String redirectedUrl = mockWebServer.url("/redirected").toString();
+    mockWebServer.enqueue(
+        new MockResponse().setResponseCode(302).addHeader("Location", redirectedUrl));
+    mockWebServer.enqueue(new MockResponse().setBody("first"));
+    mockWebServer.enqueue(new MockResponse().setBody("second"));
+    CronetEngineWrapper cronetEngineWrapper = new CronetEngineWrapper((CronetEngine) null);
+    HttpDataSource fallbackDataSource =
+        new CronetDataSource.Factory(cronetEngineWrapper, executorService)
+            .setReuseRedirectedUri(true)
+            .createDataSource();
+    DataSpec dataSpec =
+        new DataSpec.Builder().setUri(mockWebServer.url("/original").toString()).build();
+
+    fallbackDataSource.open(dataSpec);
+    fallbackDataSource.close();
+    fallbackDataSource.open(dataSpec);
+    fallbackDataSource.close();
+
+    assertThat(fallbackDataSource).isInstanceOf(DefaultHttpDataSource.class);
+    assertThat(mockWebServer.getRequestCount()).isEqualTo(3);
+    assertThat(mockWebServer.takeRequest(10, SECONDS).getPath()).isEqualTo("/original");
+    assertThat(mockWebServer.takeRequest(10, SECONDS).getPath()).isEqualTo("/redirected");
+    assertThat(mockWebServer.takeRequest(10, SECONDS).getPath()).isEqualTo("/redirected");
+  }
+
+  @Test
+  public void open_reuseRedirectInvalidContentType_clearsCacheAndThrows() throws Exception {
+    dataSourceUnderTest =
+        (CronetDataSource)
+            createCronetDataSourceFactory()
+                .setContentTypePredicate(type -> type.startsWith("audio/"))
+                .setReuseRedirectedUri(true)
+                .createDataSource();
+    dataSourceUnderTest.addTransferListener(mockTransferListener);
+    testResponseHeader.put("Content-Type", "audio/mpeg");
+    String staleUrl = "http://cdn.example.com/stale";
+    String freshUrl = "http://cdn.example.com/fresh";
+    mockReadSuccess(/* position= */ 0, /* length= */ 0);
+    mockStartActions(
+        () ->
+            dataSourceUnderTest.currentUrlRequestCallback.onResponseStarted(
+                mockUrlRequest, createUrlResponseInfoWithUrl(staleUrl, 200)),
+        () -> {
+          testResponseHeader.put("Content-Type", "text/html");
+          dataSourceUnderTest.currentUrlRequestCallback.onResponseStarted(
+              mockUrlRequest, createUrlResponseInfoWithUrl(staleUrl, 200));
+        },
+        () -> {
+          testResponseHeader.put("Content-Type", "audio/mpeg");
+          dataSourceUnderTest.currentUrlRequestCallback.onResponseStarted(
+              mockUrlRequest, createUrlResponseInfoWithUrl(freshUrl, 200));
+        },
+        () ->
+            dataSourceUnderTest.currentUrlRequestCallback.onResponseStarted(
+                mockUrlRequest, createUrlResponseInfoWithUrl(freshUrl, 200)));
+
+    dataSourceUnderTest.open(testDataSpec);
+    dataSourceUnderTest.close();
+    HttpDataSource.InvalidContentTypeException thrownType =
+        assertThrows(
+            HttpDataSource.InvalidContentTypeException.class,
+            () -> dataSourceUnderTest.open(testDataSpec));
+    dataSourceUnderTest.close();
+    dataSourceUnderTest.open(testDataSpec);
+    Uri afterInvalidContentTypeUri = dataSourceUnderTest.getUri();
+    dataSourceUnderTest.close();
+    dataSourceUnderTest.open(testDataSpec);
+    dataSourceUnderTest.close();
+
+    assertThat(thrownType.contentType).isEqualTo("text/html");
+    assertThat(afterInvalidContentTypeUri).isEqualTo(Uri.parse(freshUrl));
+    ArgumentCaptor<String> urlCaptor = ArgumentCaptor.forClass(String.class);
+    verify(mockCronetEngine, times(4)).newUrlRequestBuilder(urlCaptor.capture(), any(), any());
+    assertThat(urlCaptor.getAllValues())
+        .containsExactly(TEST_URL, staleUrl, TEST_URL, freshUrl)
+        .inOrder();
+  }
+
+  @Test
+  public void open_reuseRedirectNonCanonicalUri_doesNotCache() throws Exception {
+    dataSourceUnderTest = createReuseRedirectedUriDataSource();
+    String nonCanonicalUrl = "HTTP://TEST.EXAMPLE/file#frag";
+    String canonicalUrl = "http://test.example/file";
+    DataSpec nonCanonicalSpec = new DataSpec.Builder().setUri(nonCanonicalUrl).build();
+    mockStartActions(
+        () ->
+            dataSourceUnderTest.currentUrlRequestCallback.onResponseStarted(
+                mockUrlRequest, createUrlResponseInfoWithUrl(canonicalUrl, 200)),
+        () ->
+            dataSourceUnderTest.currentUrlRequestCallback.onResponseStarted(
+                mockUrlRequest, createUrlResponseInfoWithUrl(canonicalUrl, 200)));
+
+    dataSourceUnderTest.open(nonCanonicalSpec);
+    dataSourceUnderTest.close();
+    dataSourceUnderTest.open(nonCanonicalSpec);
+    dataSourceUnderTest.close();
+
+    ArgumentCaptor<String> urlCaptor = ArgumentCaptor.forClass(String.class);
+    verify(mockCronetEngine, times(2)).newUrlRequestBuilder(urlCaptor.capture(), any(), any());
+    assertThat(urlCaptor.getAllValues())
+        .containsExactly(nonCanonicalUrl, nonCanonicalUrl)
+        .inOrder();
+  }
+
+  @Test
+  public void open_reusedRedirectWithSetCookie_forwardsCookieAndUpdatesCache() throws Exception {
+    @Nullable CookieHandler previousCookieHandler = CookieHandler.getDefault();
+    CookieHandler.setDefault(null);
+    try {
+      List<Map<String, String>> capturedHeaders = mockCapturingUrlRequestBuilder();
+      dataSourceUnderTest =
+          (CronetDataSource)
+              createCronetDataSourceFactory()
+                  .setHandleSetCookieRequests(true)
+                  .setReuseRedirectedUri(true)
+                  .createDataSource();
+      String hop1Url = "https://cdn.example.com/hop1";
+      String hop2Url = "https://cdn.example.com/hop2";
+      mockStartActions(
+          () ->
+              dataSourceUnderTest.currentUrlRequestCallback.onResponseStarted(
+                  mockUrlRequest, createUrlResponseInfoWithUrl(hop1Url, 200)),
+          () -> {
+            testResponseHeader.put("Set-Cookie", "session=fresh; Path=/");
+            dataSourceUnderTest.currentUrlRequestCallback.onRedirectReceived(
+                mockUrlRequest, createUrlResponseInfoWithUrl(hop1Url, 302), hop2Url);
+          },
+          () -> {
+            testResponseHeader.remove("Set-Cookie");
+            dataSourceUnderTest.currentUrlRequestCallback.onResponseStarted(
+                mockUrlRequest, createUrlResponseInfoWithUrl(hop2Url, 200));
+          },
+          () ->
+              dataSourceUnderTest.currentUrlRequestCallback.onResponseStarted(
+                  mockUrlRequest, createUrlResponseInfoWithUrl(hop2Url, 200)));
+      DataSpec specWithHeaders =
+          new DataSpec.Builder()
+              .setUri(TEST_URL)
+              .setHttpRequestHeaders(Collections.singletonMap("X-Custom", "keep"))
+              .build();
+
+      dataSourceUnderTest.open(specWithHeaders);
+      dataSourceUnderTest.close();
+      dataSourceUnderTest.open(specWithHeaders);
+      Uri resolvedUri = dataSourceUnderTest.getUri();
+      dataSourceUnderTest.close();
+      dataSourceUnderTest.open(specWithHeaders);
+      dataSourceUnderTest.close();
+
+      assertThat(resolvedUri).isEqualTo(Uri.parse(hop2Url));
+      ArgumentCaptor<String> urlCaptor = ArgumentCaptor.forClass(String.class);
+      verify(mockCronetEngine, times(4)).newUrlRequestBuilder(urlCaptor.capture(), any(), any());
+      assertThat(urlCaptor.getAllValues())
+          .containsExactly(TEST_URL, hop1Url, hop2Url, hop2Url)
+          .inOrder();
+      assertThat(capturedHeaders).hasSize(4);
+      assertThat(capturedHeaders.get(2)).containsEntry("Cookie", "session=fresh;");
+      assertThat(capturedHeaders.get(2)).containsEntry("X-Custom", "keep");
+      verify(mockUrlRequest, never()).followRedirect();
+      verify(mockUrlRequest, times(4)).cancel();
+    } finally {
+      CookieHandler.setDefault(previousCookieHandler);
+    }
+  }
+
+  @Test
+  public void open_reuseRedirectInterrupted_preservesCache() throws Exception {
+    dataSourceUnderTest = createReuseRedirectedUriDataSource();
+    String redirectedUrl = "http://cdn.example.com/redirected";
+    ConditionVariable requestStarted = new ConditionVariable();
+    mockStartActions(
+        () ->
+            dataSourceUnderTest.currentUrlRequestCallback.onResponseStarted(
+                mockUrlRequest, createUrlResponseInfoWithUrl(redirectedUrl, 200)),
+        requestStarted::open,
+        () ->
+            dataSourceUnderTest.currentUrlRequestCallback.onResponseStarted(
+                mockUrlRequest, createUrlResponseInfoWithUrl(redirectedUrl, 200)));
+    AtomicReference<HttpDataSourceException> thrownException = new AtomicReference<>();
+    Thread openThread =
+        new Thread(() -> {
+          try {
+            dataSourceUnderTest.open(testDataSpec);
+          } catch (HttpDataSourceException e) {
+            thrownException.set(e);
+          }
+        });
+
+    dataSourceUnderTest.open(testDataSpec);
+    dataSourceUnderTest.close();
+    openThread.start();
+    boolean started = requestStarted.block(5000);
+    openThread.interrupt();
+    openThread.join(5000);
+    assertThat(started).isTrue();
+    assertThat(openThread.isAlive()).isFalse();
+    dataSourceUnderTest.close();
+    dataSourceUnderTest.open(testDataSpec);
+    dataSourceUnderTest.close();
+
+    assertThat(thrownException.get()).isNotNull();
+    assertThat(thrownException.get()).hasCauseThat().isInstanceOf(InterruptedIOException.class);
+    ArgumentCaptor<String> urlCaptor = ArgumentCaptor.forClass(String.class);
+    verify(mockCronetEngine, times(3)).newUrlRequestBuilder(urlCaptor.capture(), any(), any());
+    assertThat(urlCaptor.getAllValues())
+        .containsExactly(TEST_URL, redirectedUrl, redirectedUrl)
+        .inOrder();
+  }
+
+  @Test
+  public void read_byteArrayReusedInterruptedAtZeroBytes_preservesCache() throws Exception {
+    dataSourceUnderTest = createReuseRedirectedUriDataSource();
+    String redirectedUrl = "http://cdn.example.com/redirected";
+    ConditionVariable readStarted = new ConditionVariable();
+    mockStartActions(
+        () ->
+            dataSourceUnderTest.currentUrlRequestCallback.onResponseStarted(
+                mockUrlRequest, createUrlResponseInfoWithUrl(redirectedUrl, 200)),
+        () ->
+            dataSourceUnderTest.currentUrlRequestCallback.onResponseStarted(
+                mockUrlRequest, createUrlResponseInfoWithUrl(redirectedUrl, 200)),
+        () ->
+            dataSourceUnderTest.currentUrlRequestCallback.onResponseStarted(
+                mockUrlRequest, createUrlResponseInfoWithUrl(redirectedUrl, 200)));
+    doAnswer(invocation -> {
+          readStarted.open();
+          return null;
+        })
+        .when(mockUrlRequest)
+        .read(any(ByteBuffer.class));
+    byte[] buffer = new byte[8];
+    AtomicReference<HttpDataSourceException> thrownException = new AtomicReference<>();
+    Thread readThread =
+        new Thread(() -> {
+          try {
+            dataSourceUnderTest.open(testDataSpec);
+            dataSourceUnderTest.read(buffer, 0, 8);
+          } catch (HttpDataSourceException e) {
+            thrownException.set(e);
+          }
+        });
+
+    dataSourceUnderTest.open(testDataSpec);
+    dataSourceUnderTest.close();
+    readThread.start();
+    boolean started = readStarted.block(5000);
+    readThread.interrupt();
+    readThread.join(5000);
+    assertThat(started).isTrue();
+    assertThat(readThread.isAlive()).isFalse();
+    dataSourceUnderTest.close();
+    dataSourceUnderTest.open(testDataSpec);
+    dataSourceUnderTest.close();
+
+    assertThat(thrownException.get()).isNotNull();
+    assertThat(thrownException.get()).hasCauseThat().isInstanceOf(InterruptedIOException.class);
+    ArgumentCaptor<String> urlCaptor = ArgumentCaptor.forClass(String.class);
+    verify(mockCronetEngine, times(3)).newUrlRequestBuilder(urlCaptor.capture(), any(), any());
+    assertThat(urlCaptor.getAllValues())
+        .containsExactly(TEST_URL, redirectedUrl, redirectedUrl)
+        .inOrder();
+  }
+
+  @Test
+  public void read_byteBufferReusedFailAfterBytes_preservesCache() throws Exception {
+    dataSourceUnderTest = createReuseRedirectedUriDataSource();
+    String redirectedUrl = "http://cdn.example.com/redirected";
+    mockStartActions(
+        () ->
+            dataSourceUnderTest.currentUrlRequestCallback.onResponseStarted(
+                mockUrlRequest, createUrlResponseInfoWithUrl(redirectedUrl, 200)),
+        () ->
+            dataSourceUnderTest.currentUrlRequestCallback.onResponseStarted(
+                mockUrlRequest, createUrlResponseInfoWithUrl(redirectedUrl, 200)),
+        () ->
+            dataSourceUnderTest.currentUrlRequestCallback.onResponseStarted(
+                mockUrlRequest, createUrlResponseInfoWithUrl(redirectedUrl, 200)));
+    mockReadBytesThenFail(8);
+    ByteBuffer directBuffer = ByteBuffer.allocateDirect(8);
+
+    dataSourceUnderTest.open(testDataSpec);
+    dataSourceUnderTest.close();
+    dataSourceUnderTest.open(testDataSpec);
+    int bytesRead = dataSourceUnderTest.read(directBuffer);
+    directBuffer.clear();
+    assertThrows(HttpDataSourceException.class, () -> dataSourceUnderTest.read(directBuffer));
+    dataSourceUnderTest.close();
+    dataSourceUnderTest.open(testDataSpec);
+    dataSourceUnderTest.close();
+
+    assertThat(bytesRead).isEqualTo(8);
+    ArgumentCaptor<String> urlCaptor = ArgumentCaptor.forClass(String.class);
+    verify(mockCronetEngine, times(3)).newUrlRequestBuilder(urlCaptor.capture(), any(), any());
+    assertThat(urlCaptor.getAllValues())
+        .containsExactly(TEST_URL, redirectedUrl, redirectedUrl)
+        .inOrder();
+  }
+
+  @Test
+  public void read_byteBufferReusedFailAtZeroBytes_clearsCache() throws Exception {
+    dataSourceUnderTest = createReuseRedirectedUriDataSource();
+    String redirectedUrl = "http://cdn.example.com/redirected";
+    mockStartActions(
+        () ->
+            dataSourceUnderTest.currentUrlRequestCallback.onResponseStarted(
+                mockUrlRequest, createUrlResponseInfoWithUrl(redirectedUrl, 200)),
+        () ->
+            dataSourceUnderTest.currentUrlRequestCallback.onResponseStarted(
+                mockUrlRequest, createUrlResponseInfoWithUrl(redirectedUrl, 200)),
+        () ->
+            dataSourceUnderTest.currentUrlRequestCallback.onResponseStarted(
+                mockUrlRequest, createUrlResponseInfoWithUrl(redirectedUrl, 200)));
+    mockReadBytesThenFail(8);
+    ByteBuffer directBuffer = ByteBuffer.allocateDirect(8);
+
+    dataSourceUnderTest.open(testDataSpec);
+    int initialBytesRead = dataSourceUnderTest.read(directBuffer);
+    directBuffer.clear();
+    dataSourceUnderTest.close();
+    dataSourceUnderTest.open(testDataSpec);
+    assertThrows(HttpDataSourceException.class, () -> dataSourceUnderTest.read(directBuffer));
+    dataSourceUnderTest.close();
+    dataSourceUnderTest.open(testDataSpec);
+    dataSourceUnderTest.close();
+
+    assertThat(initialBytesRead).isGreaterThan(0);
+    ArgumentCaptor<String> urlCaptor = ArgumentCaptor.forClass(String.class);
+    verify(mockCronetEngine, times(3)).newUrlRequestBuilder(urlCaptor.capture(), any(), any());
+    assertThat(urlCaptor.getAllValues())
+        .containsExactly(TEST_URL, redirectedUrl, TEST_URL)
+        .inOrder();
+  }
+
+  @Test
+  public void open_permanentThenTemporaryRedirect_reusesPermanentPrefix() throws Exception {
+    String permanentUrl = "http://cdn.example.com/permanent";
+    String temp1Url = "http://cdn.example.com/temp1";
+    String temp2Url = "http://cdn.example.com/temp2";
+    String temp3Url = "http://cdn.example.com/temp3";
+    mockStartActions(
+        () ->
+            dataSourceUnderTest.currentUrlRequestCallback.onRedirectReceived(
+                mockUrlRequest, createUrlResponseInfo(301), permanentUrl),
+        () ->
+            dataSourceUnderTest.currentUrlRequestCallback.onRedirectReceived(
+                mockUrlRequest, createUrlResponseInfoWithUrl(permanentUrl, 302), temp2Url),
+        () ->
+            dataSourceUnderTest.currentUrlRequestCallback.onRedirectReceived(
+                mockUrlRequest, createUrlResponseInfoWithUrl(permanentUrl, 302), temp3Url));
+    mockFollowRedirectActions(
+        () ->
+            dataSourceUnderTest.currentUrlRequestCallback.onRedirectReceived(
+                mockUrlRequest, createUrlResponseInfoWithUrl(permanentUrl, 302), temp1Url),
+        () ->
+            dataSourceUnderTest.currentUrlRequestCallback.onResponseStarted(
+                mockUrlRequest, createUrlResponseInfoWithUrl(temp1Url, 200)),
+        () ->
+            dataSourceUnderTest.currentUrlRequestCallback.onResponseStarted(
+                mockUrlRequest, createUrlResponseInfoWithUrl(temp2Url, 200)),
+        () ->
+            dataSourceUnderTest.currentUrlRequestCallback.onResponseStarted(
+                mockUrlRequest, createUrlResponseInfoWithUrl(temp3Url, 200)));
+
+    dataSourceUnderTest.open(testDataSpec);
+    dataSourceUnderTest.close();
+    dataSourceUnderTest.open(testDataSpec);
+    Uri secondUri = dataSourceUnderTest.getUri();
+    dataSourceUnderTest.close();
+    dataSourceUnderTest.open(testDataSpec);
+    Uri thirdUri = dataSourceUnderTest.getUri();
+    dataSourceUnderTest.close();
+
+    assertThat(secondUri).isEqualTo(Uri.parse(temp2Url));
+    assertThat(thirdUri).isEqualTo(Uri.parse(temp3Url));
+    assertRequestedUrls(TEST_URL, permanentUrl, permanentUrl);
+  }
+
+  @Test
+  public void open_permanentRedirectWithSetCookie_stopsBeforeCookieHop() throws Exception {
+    @Nullable CookieHandler previousCookieHandler = CookieHandler.getDefault();
+    CookieHandler.setDefault(null);
+    try {
+      List<Map<String, String>> capturedHeaders = mockCapturingUrlRequestBuilder();
+      dataSourceUnderTest =
+          (CronetDataSource)
+              createCronetDataSourceFactory().setHandleSetCookieRequests(true).createDataSource();
+      String perm1Url = "https://cdn.example.com/perm1";
+      String perm2Url = "https://cdn.example.com/perm2";
+      String perm3Url = "https://cdn.example.com/perm3";
+      mockStartActions(
+          () ->
+              dataSourceUnderTest.currentUrlRequestCallback.onRedirectReceived(
+                  mockUrlRequest, createUrlResponseInfo(301), perm1Url),
+          () -> {
+            testResponseHeader.remove("Set-Cookie");
+            dataSourceUnderTest.currentUrlRequestCallback.onRedirectReceived(
+                mockUrlRequest, createUrlResponseInfoWithUrl(perm2Url, 301), perm3Url);
+          },
+          () -> {
+            testResponseHeader.put("Set-Cookie", "session=fresh; Path=/");
+            dataSourceUnderTest.currentUrlRequestCallback.onRedirectReceived(
+                mockUrlRequest, createUrlResponseInfoWithUrl(perm1Url, 301), perm2Url);
+          },
+          () -> {
+            testResponseHeader.remove("Set-Cookie");
+            dataSourceUnderTest.currentUrlRequestCallback.onRedirectReceived(
+                mockUrlRequest, createUrlResponseInfoWithUrl(perm2Url, 301), perm3Url);
+          });
+      mockFollowRedirectActions(
+          () -> {
+            testResponseHeader.put("Set-Cookie", "session=fresh; Path=/");
+            dataSourceUnderTest.currentUrlRequestCallback.onRedirectReceived(
+                mockUrlRequest, createUrlResponseInfoWithUrl(perm1Url, 301), perm2Url);
+          },
+          () ->
+              dataSourceUnderTest.currentUrlRequestCallback.onResponseStarted(
+                  mockUrlRequest, createUrlResponseInfoWithUrl(perm3Url, 200)),
+          () ->
+              dataSourceUnderTest.currentUrlRequestCallback.onResponseStarted(
+                  mockUrlRequest, createUrlResponseInfoWithUrl(perm3Url, 200)));
+      DataSpec specWithHeaders =
+          new DataSpec.Builder()
+              .setUri(TEST_URL)
+              .setHttpRequestHeaders(Collections.singletonMap("X-Custom", "keep"))
+              .build();
+
+      dataSourceUnderTest.open(specWithHeaders);
+      dataSourceUnderTest.close();
+      dataSourceUnderTest.open(specWithHeaders);
+      Uri resolvedUri = dataSourceUnderTest.getUri();
+      dataSourceUnderTest.close();
+
+      assertThat(resolvedUri).isEqualTo(Uri.parse(perm3Url));
+      assertThat(capturedHeaders).hasSize(4);
+      assertThat(capturedHeaders.get(1)).containsEntry("Cookie", "session=fresh;");
+      assertThat(capturedHeaders.get(1)).containsEntry("X-Custom", "keep");
+      assertThat(capturedHeaders.get(3)).containsEntry("Cookie", "session=fresh;");
+      assertThat(capturedHeaders.get(3)).containsEntry("X-Custom", "keep");
+      verify(mockUrlRequest, times(3)).followRedirect();
+      assertRequestedUrls(TEST_URL, perm2Url, perm1Url, perm2Url);
+    } finally {
+      CookieHandler.setDefault(previousCookieHandler);
+    }
+  }
+
+  @Test
+  public void open_readFailureDuringSkip_throwsOpenException() {
+    mockResponseStartSuccess();
+    mockReadFailure();
+    testUrlResponseInfo = createUrlResponseInfo(/* statusCode= */ 200);
+    testDataSpec = new DataSpec(Uri.parse(TEST_URL), /* position= */ 1000, /* length= */ 5000);
+
+    CronetDataSource.OpenException exception =
+        assertThrows(
+            CronetDataSource.OpenException.class, () -> dataSourceUnderTest.open(testDataSpec));
+
+    assertThat(exception.type).isEqualTo(HttpDataSourceException.TYPE_OPEN);
+    assertThat(exception.reason)
+        .isEqualTo(PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED);
+    assertThat(exception.cronetConnectionStatus).isEqualTo(UrlRequest.Status.READING_RESPONSE);
+    assertThat(exception).hasCauseThat().isInstanceOf(NetworkException.class);
+  }
+
+  @Test
+  public void open_readTimeoutDuringSkip_throwsOpenExceptionWithTimeoutReason() {
+    dataSourceUnderTest =
+        (CronetDataSource) createCronetDataSourceFactory().setReadTimeoutMs(0).createDataSource();
+    mockResponseStartSuccess();
+    testUrlResponseInfo = createUrlResponseInfo(/* statusCode= */ 200);
+    testDataSpec = new DataSpec(Uri.parse(TEST_URL), /* position= */ 1000, /* length= */ 5000);
+
+    CronetDataSource.OpenException exception =
+        assertThrows(
+            CronetDataSource.OpenException.class, () -> dataSourceUnderTest.open(testDataSpec));
+
+    assertThat(exception.type).isEqualTo(HttpDataSourceException.TYPE_OPEN);
+    assertThat(exception.reason)
+        .isEqualTo(PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT);
+    assertThat(exception.cronetConnectionStatus).isEqualTo(UrlRequest.Status.READING_RESPONSE);
+    assertThat(exception).hasCauseThat().isInstanceOf(SocketTimeoutException.class);
+  }
+
+  @Test
+  public void open_interruptedDuringSkip_throwsOpenException() {
+    mockResponseStartSuccess();
+    doAnswer(invocation -> {
+          ByteBuffer inputBuffer = (ByteBuffer) invocation.getArguments()[0];
+          inputBuffer.put(buildTestDataBuffer(/* position= */ 0, /* length= */ 100));
+          Thread.currentThread().interrupt();
+          dataSourceUnderTest.currentUrlRequestCallback.onReadCompleted(
+              mockUrlRequest, testUrlResponseInfo, inputBuffer);
+          return null;
+        })
+        .when(mockUrlRequest)
+        .read(any(ByteBuffer.class));
+    testUrlResponseInfo = createUrlResponseInfo(/* statusCode= */ 200);
+    testDataSpec = new DataSpec(Uri.parse(TEST_URL), /* position= */ 1000, /* length= */ 5000);
+
+    CronetDataSource.OpenException exception;
+    boolean wasInterrupted;
+    try {
+      exception =
+          assertThrows(
+              CronetDataSource.OpenException.class, () -> dataSourceUnderTest.open(testDataSpec));
+    } finally {
+      wasInterrupted = Thread.interrupted();
+    }
+
+    assertThat(wasInterrupted).isTrue();
+    assertThat(exception.type).isEqualTo(HttpDataSourceException.TYPE_OPEN);
+    assertThat(exception.reason).isEqualTo(PlaybackException.ERROR_CODE_FAILED_RUNTIME_CHECK);
+    assertThat(exception.cronetConnectionStatus).isEqualTo(UrlRequest.Status.READING_RESPONSE);
+    assertThat(exception).hasCauseThat().isInstanceOf(InterruptedIOException.class);
+  }
+
+  @Test
+  public void readByteBuffer_shorterThanContentLength_throws() throws Exception {
+    Flags.enableFlag(Flags.FLAG_THROW_ON_UNEXPECTED_END_OF_INPUT_IN_HTTP_DATA_SOURCE);
+    testResponseHeader.put("Content-Length", "100");
+    testUrlResponseInfo = createUrlResponseInfo(/* statusCode= */ 200);
+    mockResponseStartSuccess();
+    mockReadSuccess(/* position= */ 0, /* length= */ 5);
+    dataSourceUnderTest.open(testDataSpec);
+    ByteBuffer buffer = ByteBuffer.allocateDirect(16);
+
+    int firstRead = dataSourceUnderTest.read(buffer);
+    buffer.clear();
+    HttpDataSourceException exception =
+        assertThrows(HttpDataSourceException.class, () -> dataSourceUnderTest.read(buffer));
+
+    assertThat(firstRead).isEqualTo(5);
+    assertThat(exception.reason)
+        .isEqualTo(PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED);
+    assertThat(exception.type).isEqualTo(HttpDataSourceException.TYPE_READ);
+    assertThat(exception).hasCauseThat().isInstanceOf(ProtocolException.class);
+    assertThat(exception).hasCauseThat().hasMessageThat().contains("expectedBytes=100");
+    assertThat(exception).hasCauseThat().hasMessageThat().contains("bytesRead=5");
+  }
+
+  private List<Map<String, String>> mockCapturingUrlRequestBuilder() {
+    List<Map<String, String>> capturedHeaders = new ArrayList<>();
+    when(mockCronetEngine.newUrlRequestBuilder(anyString(), any(), any()))
+        .thenAnswer(invocation -> {
+          Map<String, String> headers = new HashMap<>();
+          capturedHeaders.add(headers);
+          UrlRequest.Builder builder = mock(UrlRequest.Builder.class);
+          when(builder.setPriority(anyInt())).thenReturn(builder);
+          when(builder.allowDirectExecutor()).thenReturn(builder);
+          when(builder.addHeader(anyString(), anyString()))
+              .thenAnswer(headerInvocation -> {
+                headers.put(headerInvocation.getArgument(0), headerInvocation.getArgument(1));
+                return builder;
+              });
+          when(builder.build()).thenReturn(mockUrlRequest);
+          return builder;
+        });
+    return capturedHeaders;
+  }
+
+  private void assertRequestedUrls(String... expectedUrls) {
+    ArgumentCaptor<String> urlCaptor = ArgumentCaptor.forClass(String.class);
+    verify(mockCronetEngine, times(expectedUrls.length))
+        .newUrlRequestBuilder(urlCaptor.capture(), any(), any());
+    assertThat(urlCaptor.getAllValues()).containsExactlyElementsIn(expectedUrls).inOrder();
+  }
+
+  private CronetDataSource createReuseRedirectedUriDataSource() {
+    CronetDataSource dataSource =
+        (CronetDataSource)
+            createCronetDataSourceFactory().setReuseRedirectedUri(true).createDataSource();
+    dataSource.addTransferListener(mockTransferListener);
+    return dataSource;
+  }
+
+  private void mockStartActions(Runnable... actions) {
+    Queue<Runnable> actionQueue = new ArrayDeque<>(Arrays.asList(actions));
+    doAnswer(invocation -> {
+          actionQueue.remove().run();
+          return null;
+        })
+        .when(mockUrlRequest)
+        .start();
+  }
+
+  private void mockFollowRedirectActions(Runnable... actions) {
+    Queue<Runnable> actionQueue = new ArrayDeque<>(Arrays.asList(actions));
+    doAnswer(invocation -> {
+          actionQueue.remove().run();
+          return null;
+        })
+        .when(mockUrlRequest)
+        .followRedirect();
+  }
+
+  private void mockReadBytesThenFail(int bytesBeforeFailure) {
+    AtomicInteger remaining = new AtomicInteger(bytesBeforeFailure);
+    doAnswer(invocation -> {
+          if (remaining.get() > 0) {
+            ByteBuffer inputBuffer = (ByteBuffer) invocation.getArguments()[0];
+            int readLength = min(remaining.get(), inputBuffer.remaining());
+            inputBuffer.put(buildTestDataBuffer(0, readLength));
+            remaining.addAndGet(-readLength);
+            dataSourceUnderTest.currentUrlRequestCallback.onReadCompleted(
+                mockUrlRequest, testUrlResponseInfo, inputBuffer);
+          } else {
+            dataSourceUnderTest.currentUrlRequestCallback.onFailed(
+                mockUrlRequest,
+                createUrlResponseInfo(500),
+                createNetworkException(
+                    /* errorCode= */ Integer.MAX_VALUE,
+                    /* cause= */ new IllegalArgumentException()));
+          }
+          return null;
+        })
+        .when(mockUrlRequest)
+        .read(any(ByteBuffer.class));
+  }
+
   // Helper methods.
 
   private CronetDataSource.Factory createCronetDataSourceFactory() {
@@ -1582,128 +2271,118 @@ public final class CronetDataSourceTest {
   }
 
   private void mockStatusResponse() {
-    doAnswer(
-            invocation -> {
-              UrlRequest.StatusListener statusListener =
-                  (UrlRequest.StatusListener) invocation.getArguments()[0];
-              statusListener.onStatus(TEST_CONNECTION_STATUS);
-              return null;
-            })
+    doAnswer(invocation -> {
+          UrlRequest.StatusListener statusListener =
+              (UrlRequest.StatusListener) invocation.getArguments()[0];
+          statusListener.onStatus(TEST_CONNECTION_STATUS);
+          return null;
+        })
         .when(mockUrlRequest)
         .getStatus(any(UrlRequest.StatusListener.class));
   }
 
   private void mockResponseStartSuccess() {
-    doAnswer(
-            invocation -> {
-              dataSourceUnderTest.currentUrlRequestCallback.onResponseStarted(
-                  mockUrlRequest, testUrlResponseInfo);
-              return null;
-            })
+    doAnswer(invocation -> {
+          dataSourceUnderTest.currentUrlRequestCallback.onResponseStarted(
+              mockUrlRequest, testUrlResponseInfo);
+          return null;
+        })
         .when(mockUrlRequest)
         .start();
   }
 
   private void mockResponseStartRedirect() {
-    doAnswer(
-            invocation -> {
-              dataSourceUnderTest.currentUrlRequestCallback.onRedirectReceived(
-                  mockUrlRequest,
-                  createUrlResponseInfo(307), // statusCode
-                  "http://redirect.location.com");
-              return null;
-            })
+    doAnswer(invocation -> {
+          dataSourceUnderTest.currentUrlRequestCallback.onRedirectReceived(
+              mockUrlRequest,
+              createUrlResponseInfo(307), // statusCode
+              "http://redirect.location.com");
+          return null;
+        })
         .when(mockUrlRequest)
         .start();
   }
 
   private void mockSingleRedirectSuccess(int responseCode) {
-    doAnswer(
-            invocation -> {
-              if (!redirectCalled) {
-                redirectCalled = true;
-                dataSourceUnderTest.currentUrlRequestCallback.onRedirectReceived(
-                    mockUrlRequest,
-                    createUrlResponseInfoWithUrl("http://example.com/video", responseCode),
-                    "http://example.com/video/redirect");
-              } else {
-                dataSourceUnderTest.currentUrlRequestCallback.onResponseStarted(
-                    mockUrlRequest, testUrlResponseInfo);
-              }
-              return null;
-            })
+    doAnswer(invocation -> {
+          if (!redirectCalled) {
+            redirectCalled = true;
+            dataSourceUnderTest.currentUrlRequestCallback.onRedirectReceived(
+                mockUrlRequest,
+                createUrlResponseInfoWithUrl("http://example.com/video", responseCode),
+                "http://example.com/video/redirect");
+          } else {
+            dataSourceUnderTest.currentUrlRequestCallback.onResponseStarted(
+                mockUrlRequest, testUrlResponseInfo);
+          }
+          return null;
+        })
         .when(mockUrlRequest)
         .start();
   }
 
   private void mockFollowRedirectSuccess() {
-    doAnswer(
-            invocation -> {
-              dataSourceUnderTest.currentUrlRequestCallback.onResponseStarted(
-                  mockUrlRequest, testUrlResponseInfo);
-              return null;
-            })
+    doAnswer(invocation -> {
+          dataSourceUnderTest.currentUrlRequestCallback.onResponseStarted(
+              mockUrlRequest, testUrlResponseInfo);
+          return null;
+        })
         .when(mockUrlRequest)
         .followRedirect();
   }
 
   private void mockResponseStartFailure(int errorCode, Throwable cause) {
-    doAnswer(
-            invocation -> {
-              dataSourceUnderTest.currentUrlRequestCallback.onFailed(
-                  mockUrlRequest,
-                  createUrlResponseInfo(500), // statusCode
-                  createNetworkException(errorCode, cause));
-              return null;
-            })
+    doAnswer(invocation -> {
+          dataSourceUnderTest.currentUrlRequestCallback.onFailed(
+              mockUrlRequest,
+              createUrlResponseInfo(500), // statusCode
+              createNetworkException(errorCode, cause));
+          return null;
+        })
         .when(mockUrlRequest)
         .start();
   }
 
   private void mockReadSuccess(int position, int length) {
     final int[] positionAndRemaining = new int[] {position, length};
-    doAnswer(
-            invocation -> {
-              if (positionAndRemaining[1] == 0) {
-                dataSourceUnderTest.currentUrlRequestCallback.onSucceeded(
-                    mockUrlRequest, testUrlResponseInfo);
-              } else {
-                ByteBuffer inputBuffer = (ByteBuffer) invocation.getArguments()[0];
-                int readLength = min(positionAndRemaining[1], inputBuffer.remaining());
-                inputBuffer.put(buildTestDataBuffer(positionAndRemaining[0], readLength));
-                positionAndRemaining[0] += readLength;
-                positionAndRemaining[1] -= readLength;
-                dataSourceUnderTest.currentUrlRequestCallback.onReadCompleted(
-                    mockUrlRequest, testUrlResponseInfo, inputBuffer);
-              }
-              return null;
-            })
+    doAnswer(invocation -> {
+          if (positionAndRemaining[1] == 0) {
+            dataSourceUnderTest.currentUrlRequestCallback.onSucceeded(
+                mockUrlRequest, testUrlResponseInfo);
+          } else {
+            ByteBuffer inputBuffer = (ByteBuffer) invocation.getArguments()[0];
+            int readLength = min(positionAndRemaining[1], inputBuffer.remaining());
+            inputBuffer.put(buildTestDataBuffer(positionAndRemaining[0], readLength));
+            positionAndRemaining[0] += readLength;
+            positionAndRemaining[1] -= readLength;
+            dataSourceUnderTest.currentUrlRequestCallback.onReadCompleted(
+                mockUrlRequest, testUrlResponseInfo, inputBuffer);
+          }
+          return null;
+        })
         .when(mockUrlRequest)
         .read(any(ByteBuffer.class));
   }
 
   private void mockReadFailure() {
-    doAnswer(
-            invocation -> {
-              dataSourceUnderTest.currentUrlRequestCallback.onFailed(
-                  mockUrlRequest,
-                  createUrlResponseInfo(500), // statusCode
-                  createNetworkException(
-                      /* errorCode= */ Integer.MAX_VALUE,
-                      /* cause= */ new IllegalArgumentException()));
-              return null;
-            })
+    doAnswer(invocation -> {
+          dataSourceUnderTest.currentUrlRequestCallback.onFailed(
+              mockUrlRequest,
+              createUrlResponseInfo(500), // statusCode
+              createNetworkException(
+                  /* errorCode= */ Integer.MAX_VALUE, /* cause= */ new IllegalArgumentException()));
+          return null;
+        })
         .when(mockUrlRequest)
         .read(any(ByteBuffer.class));
   }
 
   private ConditionVariable buildReadStartedCondition() {
     final ConditionVariable startedCondition = new ConditionVariable();
-    doAnswer(
-            invocation -> {
-              startedCondition.open();
-              return null;
-            })
+    doAnswer(invocation -> {
+          startedCondition.open();
+          return null;
+        })
         .when(mockUrlRequest)
         .read(any(ByteBuffer.class));
     return startedCondition;
@@ -1711,11 +2390,10 @@ public final class CronetDataSourceTest {
 
   private ConditionVariable buildUrlRequestStartedCondition() {
     final ConditionVariable startedCondition = new ConditionVariable();
-    doAnswer(
-            invocation -> {
-              startedCondition.open();
-              return null;
-            })
+    doAnswer(invocation -> {
+          startedCondition.open();
+          return null;
+        })
         .when(mockUrlRequest)
         .start();
     return startedCondition;

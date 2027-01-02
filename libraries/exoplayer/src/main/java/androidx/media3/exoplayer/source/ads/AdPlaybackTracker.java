@@ -19,6 +19,7 @@ import static androidx.annotation.RestrictTo.Scope.LIBRARY_GROUP;
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkNotNull;
 import static com.google.common.base.Preconditions.checkState;
+import static com.google.common.util.concurrent.Futures.immediateFuture;
 
 import android.os.Looper;
 import androidx.annotation.RestrictTo;
@@ -32,8 +33,10 @@ import androidx.media3.common.Player;
 import androidx.media3.common.Timeline;
 import androidx.media3.common.Tracks;
 import androidx.media3.common.util.Log;
+import androidx.media3.exoplayer.source.MediaSource;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableSet;
+import com.google.common.util.concurrent.ListenableFuture;
 import com.google.errorprone.annotations.CanIgnoreReturnValue;
 import java.io.IOException;
 import java.util.LinkedHashMap;
@@ -97,6 +100,47 @@ public final class AdPlaybackTracker {
      * @param player The active {@link Player}, or {@code null} if detached.
      */
     default void onPlayerChanged(@Nullable Player player) {}
+
+    /**
+     * Asynchronously resolves or augments the content {@link MediaItem} before the content {@link
+     * MediaSource} is prepared and before {@link #onSessionStarted} is called.
+     *
+     * <p>The default implementation returns an immediate {@link ListenableFuture} containing {@code
+     * originalMediaItem}.
+     *
+     * <p>{@link AdsMediaSource} triggers this call once per preparation cycle and does not call it
+     * again while the source remains prepared. It may be called again for the same {@code adsId} if
+     * the {@link AdsMediaSource} is released and prepared again (for example, {@link Player#stop()}
+     * followed by {@link Player#prepare()}, or retrying after a resolution error). On a subsequent
+     * call for the same {@code adsId}, implementations should cancel any prior unresolved
+     * resolution and discard any unstarted resolution state for that {@code adsId}.
+     *
+     * <p>Implementations should observe cancellation of the returned {@link ListenableFuture} to
+     * abort in-flight work, but cancellation only covers the window before the future completes. A
+     * successful resolution does not guarantee a following {@link #onSessionStarted} call (for
+     * example, if {@link AdsMediaSource} is released after completion but before session start
+     * runs, or if {@link AdPlaybackTracker#startSession} is called with no player attached or after
+     * {@link AdPlaybackTracker#release()}).
+     *
+     * <p>Any resolved {@link MediaItem} must preserve the {@link MediaItem.AdsConfiguration#adsId}
+     * of {@code originalMediaItem} (both {@code null}, or equal via {@link Object#equals}).
+     *
+     * <p>The returned {@link ListenableFuture} may complete on any thread. Implementations must
+     * report resolution failures (including failures caused by application-provided callbacks or
+     * invalid inputs) by returning a failed {@link ListenableFuture} rather than throwing
+     * synchronously, and must not return {@code null}. Any synchronous exception or {@code null}
+     * return propagates from {@link AdPlaybackTracker#resolveContentMediaItem} as a programming
+     * error.
+     *
+     * @param adsId The opaque ads identifier for the upcoming session.
+     * @param originalMediaItem The original {@link MediaItem} configured on the {@link Player}.
+     * @param adViewProvider The {@link AdViewProvider} for the ad UI.
+     * @return A {@link ListenableFuture} resolving to the playable content {@link MediaItem}.
+     */
+    default ListenableFuture<MediaItem> resolveContentMediaItem(
+        Object adsId, MediaItem originalMediaItem, AdViewProvider adViewProvider) {
+      return immediateFuture(originalMediaItem);
+    }
 
     /**
      * Called when an {@link AdsMediaSource} session starts for the given {@code adsId}.
@@ -173,6 +217,19 @@ public final class AdPlaybackTracker {
 
     /**
      * Called when timed {@link Metadata} is emitted while playing the specified ad.
+     *
+     * <p>Metadata emitted while an ad is buffering before {@link #onAdStarted} (for example, at
+     * presentation time {@code 0} of a pre-roll ad) is deferred and delivered immediately after
+     * {@link #onAdStarted} once playback of the ad starts. Deferred metadata is discarded if the ad
+     * does not start (for example, if the ad is skipped or errors, an {@link AdPlaybackState}
+     * update marks it as no longer unplayed, playback moves away from the ad, or the player or
+     * session changes).
+     *
+     * <p>Note: Because {@link Player.Listener#onMetadata} does not identify the owning period,
+     * timed metadata emitted at the start of a newly entered period before {@link
+     * Player.Listener#onPositionDiscontinuity} updates the player's current period (such as at
+     * presentation time {@code 0} when transitioning from content to a mid-roll ad or between ads
+     * in an ad pod) may be dropped or attributed to the preceding ad.
      *
      * @param adsId The session identifier.
      * @param adGroupIndex The ad group index.
@@ -346,11 +403,15 @@ public final class AdPlaybackTracker {
    * <p>Must be called on this tracker's {@link Looper} thread.
    *
    * @param player The {@link Player} to observe, or {@code null} to detach. If non-null, its {@link
-   *     Player#getApplicationLooper()} must match this tracker's {@link Looper}.
+   *     Player#getApplicationLooper()} must match this tracker's {@link Looper}, and both {@link
+   *     Player#COMMAND_GET_TIMELINE} and {@link Player#COMMAND_GET_CURRENT_MEDIA_ITEM} must be
+   *     available and remain available while attached.
    * @throws IllegalStateException If called on a thread other than this tracker's {@link Looper}
    *     thread or after {@link #release()}.
    * @throws IllegalArgumentException If {@code player} is non-null and its {@link
-   *     Player#getApplicationLooper()} does not match this tracker's {@link Looper}.
+   *     Player#getApplicationLooper()} does not match this tracker's {@link Looper}, or if {@link
+   *     Player#COMMAND_GET_TIMELINE} or {@link Player#COMMAND_GET_CURRENT_MEDIA_ITEM} is not
+   *     available.
    */
   public void setPlayer(@Nullable Player player) {
     verifyLooperThread();
@@ -537,6 +598,51 @@ public final class AdPlaybackTracker {
   }
 
   /**
+   * Delegates content {@link MediaItem} resolution to the configured {@link SdkBridge}, or
+   * immediately resolves to {@code originalMediaItem} if no bridge is set or this tracker has
+   * already been released.
+   *
+   * <p>The pass-through behavior when no {@link SdkBridge} is set or after {@link #release()} is
+   * intentional, including for items whose URI scheme requires resolution before playback (such as
+   * {@code sgai://}). Because this tracker is scheme-agnostic, failing playback of an unresolved
+   * {@link MediaItem} is the responsibility of the scheme-aware layer (for example, the calling
+   * {@link AdsLoader} or downstream {@link MediaSource.Factory}).
+   *
+   * <p>Intended to be called from {@link AdsLoader#resolveContentMediaItem}. {@link AdsMediaSource}
+   * calls resolution once per preparation cycle and does not call it again while the source remains
+   * prepared. It may be called again for the same {@code adsId} if the {@link AdsMediaSource} is
+   * released and prepared again (for example, {@link Player#stop()} followed by {@link
+   * Player#prepare()}, or retrying after a resolution error). On a subsequent call for the same
+   * {@code adsId}, the configured {@link SdkBridge} should cancel any prior unresolved resolution
+   * and discard any unstarted resolution state for that {@code adsId}.
+   *
+   * <p>Must be called on this tracker's {@link Looper} thread. The returned {@link
+   * ListenableFuture} may complete on any thread.
+   *
+   * @param adsId The opaque ads identifier for the upcoming session.
+   * @param originalMediaItem The original {@link MediaItem} configured on the {@link Player}.
+   * @param adViewProvider The {@link AdViewProvider} for the ad UI.
+   * @return A {@link ListenableFuture} resolving to the playable content {@link MediaItem}.
+   * @throws IllegalStateException If called on a thread other than this tracker's {@link Looper}
+   *     thread.
+   * @throws NullPointerException If any argument is {@code null} or if {@link
+   *     SdkBridge#resolveContentMediaItem} returns {@code null}.
+   */
+  public ListenableFuture<MediaItem> resolveContentMediaItem(
+      Object adsId, MediaItem originalMediaItem, AdViewProvider adViewProvider) {
+    verifyLooperThread();
+    checkNotNull(adsId);
+    checkNotNull(originalMediaItem);
+    checkNotNull(adViewProvider);
+    if (isReleased || sdkBridge == null) {
+      return immediateFuture(originalMediaItem);
+    }
+    return checkNotNull(
+        sdkBridge.resolveContentMediaItem(adsId, originalMediaItem, adViewProvider),
+        "SdkBridge.resolveContentMediaItem must not return null");
+  }
+
+  /**
    * Registers an active {@link AdsMediaSource} session for {@code initialAdPlaybackState.adsId},
    * publishes {@code initialAdPlaybackState} to {@code eventListener}, and notifies {@link
    * SdkBridge#onSessionStarted} (unless the session was stopped while publishing {@code
@@ -684,9 +790,9 @@ public final class AdPlaybackTracker {
    *
    * <p>This method should be called when the tracker is no longer needed (for example, from {@link
    * AdsLoader#release()}). Once released, the tracker cannot be reused; calling any method other
-   * than {@link #release()} or the {@link AdsMediaSource} callbacks ({@link #startSession}, {@link
-   * #stopSession}, {@link #handlePrepareComplete}, {@link #handlePrepareError}) throws {@link
-   * IllegalStateException}.
+   * than {@link #release()} or the {@link AdsMediaSource} callbacks ({@link
+   * #resolveContentMediaItem}, {@link #startSession}, {@link #stopSession}, {@link
+   * #handlePrepareComplete}, {@link #handlePrepareError}) throws {@link IllegalStateException}.
    *
    * <p>Must be called on this tracker's {@link Looper} thread.
    *
@@ -708,6 +814,7 @@ public final class AdPlaybackTracker {
 
   // Internal methods.
 
+  @SuppressWarnings("ReferenceEquality")
   private void setPlayerInternal(@Nullable Player player) {
     if (this.player == player) {
       return;
@@ -718,15 +825,19 @@ public final class AdPlaybackTracker {
           "Player application looper (%s) must match tracker looper (%s)",
           player.getApplicationLooper(),
           looper);
+      checkArgument(
+          player.isCommandAvailable(Player.COMMAND_GET_TIMELINE),
+          "Player must support Player.COMMAND_GET_TIMELINE");
+      checkArgument(
+          player.isCommandAvailable(Player.COMMAND_GET_CURRENT_MEDIA_ITEM),
+          "Player must support Player.COMMAND_GET_CURRENT_MEDIA_ITEM");
     }
     if (this.player != null) {
       this.player.removeListener(playerListener);
     }
     for (AdSession session : ImmutableList.copyOf(sessionsByAdsId.values())) {
-      // End the ad group for any active sessions when the player listener is removed.
-      if (session.isInAdGroup()) {
-        session.endAdGroup();
-      }
+      // End the ad group and discard pending metadata for active sessions when detaching.
+      session.handlePlayerDetached();
     }
     this.player = player;
     if (player != null) {
@@ -1011,9 +1122,15 @@ public final class AdPlaybackTracker {
                     || reason == Player.DISCONTINUITY_REASON_SKIP)
                 && newPosition.adIndexInAdGroup != C.INDEX_UNSET
                 && newPosition.adIndexInAdGroup < oldPosition.adIndexInAdGroup;
-        if (!stayedOnSameAd && !preemptedByEarlierAdInSameGroup) {
-          oldSession.handleAdEnded(
-              oldPosition.adGroupIndex, oldPosition.adIndexInAdGroup, reason, playWhenReady);
+        if (!stayedOnSameAd) {
+          if (preemptedByEarlierAdInSameGroup) {
+            // Covers the case when an earlier ad is re-enabled by the user and immediately
+            // promoted to play after the timeline refresh.
+            oldSession.handleAdPreempted(oldPosition.adGroupIndex, oldPosition.adIndexInAdGroup);
+          } else {
+            oldSession.handleAdEnded(
+                oldPosition.adGroupIndex, oldPosition.adIndexInAdGroup, reason, playWhenReady);
+          }
         }
         if (!stayedInSameAdGroup) {
           oldSession.endAdGroup();
@@ -1039,6 +1156,29 @@ public final class AdPlaybackTracker {
     @Override
     public void onAvailableCommandsChanged(Player.Commands availableCommands) {
       syncVolume();
+    }
+
+    // TODO(b/591868826): Remove the period-transition ordering caveat on SdkBridge.onAdMetadata
+    // once ExoPlayer orders timeUs = 0 metadata after onPositionDiscontinuity.
+    @Override
+    public void onMetadata(Metadata metadata) {
+      @Nullable Player currentPlayer = player;
+      if (currentPlayer == null || !currentPlayer.isPlayingAd()) {
+        return;
+      }
+      @Nullable AdSession session = getCurrentSession(currentPlayer, scratchPeriod);
+      if (session == null) {
+        return;
+      }
+      int adGroupIndex = currentPlayer.getCurrentAdGroupIndex();
+      int adIndexInAdGroup = currentPlayer.getCurrentAdIndexInAdGroup();
+      // Forward immediately if the ad has started, or allow AdSession to buffer metadata emitted
+      // while the player is still in STATE_BUFFERING waiting to start the ad (ignoring unstarted
+      // ads when already in another state, such as a player attached mid-ad).
+      if (session.isPlayingAd(adGroupIndex, adIndexInAdGroup)
+          || currentPlayer.getPlaybackState() == Player.STATE_BUFFERING) {
+        session.notifyAdMetadata(adGroupIndex, adIndexInAdGroup, metadata);
+      }
     }
 
     @Override

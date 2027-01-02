@@ -16,6 +16,7 @@
 package androidx.media3.exoplayer.audio;
 
 import static android.os.Build.VERSION.SDK_INT;
+import static androidx.media3.exoplayer.DecoderReuseEvaluation.DISCARD_REASON_AUDIO_ENCODING_CHANGED;
 import static androidx.media3.exoplayer.DecoderReuseEvaluation.DISCARD_REASON_MAX_INPUT_SIZE_EXCEEDED;
 import static androidx.media3.exoplayer.DecoderReuseEvaluation.REUSE_RESULT_NO;
 import static com.google.common.base.MoreObjects.firstNonNull;
@@ -83,6 +84,7 @@ import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Objects;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Consumer;
 import org.jspecify.annotations.Nullable;
 
 /**
@@ -114,6 +116,9 @@ import org.jspecify.annotations.Nullable;
  *       message payload should be an {@link Integer}.
  *   <li>Message with type {@link #MSG_SET_AUDIO_OUTPUT_PROVIDER} to set the audio output provider.
  *       The message payload must be an {@link AudioOutputProvider} instance.
+ *   <li>Message with type {@link #MSG_QUERY_HAS_AUDIBLE_AUDIO_OUTPUT} to query whether this
+ *       renderer outputs audible local audio. The message payload must be a {@code
+ *       Consumer<Boolean>}.
  *   <li>Message with type {@link #MSG_SET_CODEC_PARAMETERS} to set a collection of codec
  *       parameters. The message payload should be a {@link CodecParameters} instance. This is only
  *       supported on API level 29 and above.
@@ -134,6 +139,7 @@ public class MediaCodecAudioRenderer extends MediaCodecRenderer implements Media
   private static final String VIVO_BITS_PER_SAMPLE_KEY = "v-bits-per-sample";
 
   private static final long READY_GRACE_PERIOD_MS = 100;
+  private static final int OPUS_ID_HEADER_MIN_SIZE_BYTES = 19;
 
   private final Context context;
   private final EventDispatcher eventDispatcher;
@@ -148,6 +154,7 @@ public class MediaCodecAudioRenderer extends MediaCodecRenderer implements Media
 
   private int codecMaxInputSize;
   private boolean codecNeedsVorbisToAndroidChannelMappingWorkaround;
+  private boolean codecRequestedFloatOutput;
   private @Nullable Format inputFormat;
 
   /** Codec used for DRM decryption only in passthrough and offload. */
@@ -384,24 +391,33 @@ public class MediaCodecAudioRenderer extends MediaCodecRenderer implements Media
       return RendererCapabilities.create(C.FORMAT_UNSUPPORTED_SUBTYPE);
     }
     // For all other input formats, we expect the decoder to output 16-bit PCM.
-    Format decoderOutputPcmFormat =
-        Util.getPcmFormat(C.ENCODING_PCM_16BIT, format.channelCount, format.sampleRate);
+    Format resolvedFormat = maybeResolveOpusFormat(format);
+    Format decoderOutputPcmFormat = getDecoderOutputPcmFormat(resolvedFormat, C.ENCODING_PCM_16BIT);
     if (!audioSink.supportsFormat(decoderOutputPcmFormat)) {
       return RendererCapabilities.create(C.FORMAT_UNSUPPORTED_SUBTYPE);
     }
+    // Check decrypt-only support against the unresolved input format to match shouldUseBypass().
     List<MediaCodecInfo> decoderInfos =
-        getDecoderInfos(mediaCodecSelector, format, /* requiresSecureDecoder= */ false, audioSink);
+        getDecoderInfos(
+            mediaCodecSelector,
+            resolvedFormat,
+            /* requiresSecureDecoder= */ false,
+            /* allowDecryptOnlyDecoder= */ audioSink.supportsFormat(format));
     if (decoderInfos.isEmpty()) {
       if (Flags.isEnabled(Flags.FLAG_UNIFIED_DECODER_RENDERER)
-          && (formatHasDrm || format.drmInitData != null)) {
+          && (formatHasDrm || resolvedFormat.drmInitData != null)) {
         Format unencryptedFormat =
-            format.buildUpon().setCryptoType(C.CRYPTO_TYPE_NONE).setDrmInitData(null).build();
+            resolvedFormat
+                .buildUpon()
+                .setCryptoType(C.CRYPTO_TYPE_NONE)
+                .setDrmInitData(null)
+                .build();
         List<MediaCodecInfo> unencryptedDecoderInfos =
             getDecoderInfos(
                 mediaCodecSelector,
                 unencryptedFormat,
                 /* requiresSecureDecoder= */ false,
-                audioSink);
+                /* allowDecryptOnlyDecoder= */ false);
         if (!unencryptedDecoderInfos.isEmpty()) {
           for (int i = 0; i < unencryptedDecoderInfos.size(); i++) {
             if (unencryptedDecoderInfos.get(i).isFormatSupported(context, unencryptedFormat)) {
@@ -419,13 +435,13 @@ public class MediaCodecAudioRenderer extends MediaCodecRenderer implements Media
     // Check whether the first decoder supports the format. This is the preferred decoder for the
     // format's MIME type, according to the MediaCodecSelector.
     MediaCodecInfo decoderInfo = decoderInfos.get(0);
-    boolean isFormatSupported = decoderInfo.isFormatSupported(context, format);
+    boolean isFormatSupported = decoderInfo.isFormatSupported(context, resolvedFormat);
     boolean isPreferredDecoder = true;
     if (!isFormatSupported) {
       // Check whether any of the other decoders support the format.
       for (int i = 1; i < decoderInfos.size(); i++) {
         MediaCodecInfo otherDecoderInfo = decoderInfos.get(i);
-        if (otherDecoderInfo.isFormatSupported(context, format)) {
+        if (otherDecoderInfo.isFormatSupported(context, resolvedFormat)) {
           decoderInfo = otherDecoderInfo;
           isFormatSupported = true;
           isPreferredDecoder = false;
@@ -437,7 +453,7 @@ public class MediaCodecAudioRenderer extends MediaCodecRenderer implements Media
     int formatSupport = isFormatSupported ? C.FORMAT_HANDLED : C.FORMAT_EXCEEDS_CAPABILITIES;
     @AdaptiveSupport
     int adaptiveSupport =
-        isFormatSupported && decoderInfo.isSeamlessAdaptationSupported(format)
+        isFormatSupported && decoderInfo.isSeamlessAdaptationSupported(resolvedFormat)
             ? ADAPTIVE_SEAMLESS
             : ADAPTIVE_NOT_SEAMLESS;
     @HardwareAccelerationSupport
@@ -489,10 +505,16 @@ public class MediaCodecAudioRenderer extends MediaCodecRenderer implements Media
   protected List<MediaCodecInfo> getDecoderInfos(
       MediaCodecSelector mediaCodecSelector, Format format, boolean requiresSecureDecoder)
       throws DecoderQueryException {
+    Format resolvedFormat = maybeResolveOpusFormat(format);
     return MediaCodecUtil.getDecoderInfosSortedByFormatSupport(
         context,
-        getDecoderInfos(mediaCodecSelector, format, requiresSecureDecoder, audioSink),
-        format);
+        getDecoderInfos(
+            mediaCodecSelector,
+            resolvedFormat,
+            requiresSecureDecoder,
+            /* allowDecryptOnlyDecoder= */ format.sampleMimeType != null
+                && audioSink.supportsFormat(format)),
+        resolvedFormat);
   }
 
   /**
@@ -507,7 +529,8 @@ public class MediaCodecAudioRenderer extends MediaCodecRenderer implements Media
    * @param mediaCodecSelector The decoder selector.
    * @param format The {@link Format} for which a decoder is required.
    * @param requiresSecureDecoder Whether a secure decoder is required.
-   * @param audioSink The {@link AudioSink} to which audio will be output.
+   * @param allowDecryptOnlyDecoder Whether a decrypt-only decoder may be returned, because the sink
+   *     supports the input format directly.
    * @return A list of {@link MediaCodecInfo}s corresponding to decoders. May be empty.
    * @throws DecoderQueryException Thrown if there was an error querying decoders.
    */
@@ -515,12 +538,12 @@ public class MediaCodecAudioRenderer extends MediaCodecRenderer implements Media
       MediaCodecSelector mediaCodecSelector,
       Format format,
       boolean requiresSecureDecoder,
-      AudioSink audioSink)
+      boolean allowDecryptOnlyDecoder)
       throws DecoderQueryException {
     if (format.sampleMimeType == null) {
       return ImmutableList.of();
     }
-    if (audioSink.supportsFormat(format)) {
+    if (allowDecryptOnlyDecoder) {
       // The format is supported directly, so a codec is only needed for decryption.
       @Nullable MediaCodecInfo codecInfo = MediaCodecUtil.getDecryptOnlyDecoderInfo();
       if (codecInfo != null) {
@@ -533,12 +556,12 @@ public class MediaCodecAudioRenderer extends MediaCodecRenderer implements Media
 
   @Override
   protected boolean shouldUseBypass(Format format) {
-    if (!isPcm(format)
-        && getConfiguration().offloadModePreferred != AudioSink.OFFLOAD_MODE_DISABLED) {
+    @AudioSink.OffloadMode int offloadModePreferred = getConfiguration().offloadModePreferred;
+    if (!isPcm(format) && isEncodedOffloadMode(offloadModePreferred)) {
       @AudioOffloadSupport int audioOffloadSupport = getAudioOffloadSupport(format);
       if ((audioOffloadSupport & RendererCapabilities.AUDIO_OFFLOAD_ENCODED_SUPPORTED) != 0
-          && (getConfiguration().offloadModePreferred
-                  == AudioSink.OFFLOAD_MODE_ENABLED_GAPLESS_NOT_REQUIRED
+          && (offloadModePreferred
+                  == AudioSink.OFFLOAD_MODE_ENCODED_OFFLOAD_ENABLED_GAPLESS_NOT_REQUIRED
               || (audioOffloadSupport
                       & RendererCapabilities.AUDIO_OFFLOAD_ENCODED_GAPLESS_SUPPORTED)
                   != 0
@@ -557,9 +580,15 @@ public class MediaCodecAudioRenderer extends MediaCodecRenderer implements Media
       float codecOperatingRate) {
     codecMaxInputSize = getCodecMaxInputSize(codecInfo, format, getStreamFormats());
     codecNeedsVorbisToAndroidChannelMappingWorkaround =
-        codecNeedsVorbisToAndroidChannelMappingWorkaround(codecInfo.name);
+        codecInfo instanceof ExtensionCodecInfo
+            ? ((ExtensionCodecInfo) codecInfo).needsVorbisToAndroidChannelMappingWorkaround()
+            : codecNeedsVorbisToAndroidChannelMappingWorkaround(codecInfo.name);
     MediaFormat mediaFormat =
         getMediaFormat(format, codecInfo.codecMimeType, codecMaxInputSize, codecOperatingRate);
+    codecRequestedFloatOutput =
+        mediaFormat.containsKey(MediaFormat.KEY_PCM_ENCODING)
+            && mediaFormat.getInteger(MediaFormat.KEY_PCM_ENCODING)
+                == AudioFormat.ENCODING_PCM_FLOAT;
     // Store the input MIME type if we're only using the codec for decryption.
     boolean decryptOnlyCodecEnabled =
         MimeTypes.AUDIO_RAW.equals(codecInfo.mimeType)
@@ -585,6 +614,12 @@ public class MediaCodecAudioRenderer extends MediaCodecRenderer implements Media
     }
     if (!(codecInfo instanceof ExtensionCodecInfo) && newFormat.maxInputSize > codecMaxInputSize) {
       discardReasons |= DISCARD_REASON_MAX_INPUT_SIZE_EXCEEDED;
+    }
+    if (Flags.isEnabled(Flags.FLAG_ENABLE_PCM_AUDIO_OFFLOAD)
+        && decryptOnlyCodecFormat == null
+        && codecRequestedFloatOutput
+            != shouldRequestFloatOutput(maybeResolveOpusFormat(newFormat))) {
+      discardReasons |= DISCARD_REASON_AUDIO_ENCODING_CHANGED;
     }
 
     return new DecoderReuseEvaluation(
@@ -754,11 +789,18 @@ public class MediaCodecAudioRenderer extends MediaCodecRenderer implements Media
     }
     try {
       if (SDK_INT >= 29) {
-        if (isBypassEnabled()
-            && getConfiguration().offloadModePreferred != AudioSink.OFFLOAD_MODE_DISABLED) {
+        @AudioSink.OffloadMode int offloadModePreferred = getConfiguration().offloadModePreferred;
+        if (isBypassEnabled() && isEncodedOffloadMode(offloadModePreferred)) {
           // TODO(b/280050553): Investigate potential issue where bypass is enabled for passthrough
           //  but offload is not supported
-          audioSink.setOffloadMode(getConfiguration().offloadModePreferred);
+          audioSink.setOffloadMode(offloadModePreferred);
+        } else if (Flags.isEnabled(Flags.FLAG_ENABLE_PCM_AUDIO_OFFLOAD)
+            && isPcm(audioSinkInputFormat)
+            && offloadModePreferred == AudioSink.OFFLOAD_MODE_PCM_OFFLOAD_ENABLED) {
+          // Check the sink input format rather than whether bypass is enabled: raw PCM input is
+          // played with bypass enabled, and a decrypt-only codec passes encoded audio to the sink
+          // with bypass disabled.
+          audioSink.setOffloadMode(AudioSink.OFFLOAD_MODE_PCM_OFFLOAD_ENABLED);
         } else {
           audioSink.setOffloadMode(AudioSink.OFFLOAD_MODE_DISABLED);
         }
@@ -869,6 +911,10 @@ public class MediaCodecAudioRenderer extends MediaCodecRenderer implements Media
     clearPendingEncoderPadding();
     nextBufferToWritePresentationTimeUs = C.TIME_UNSET;
     hasReportedAudioPositionAdvancing = false;
+    if (SDK_INT >= 29) {
+      // Clear offload mode so another renderer reusing this sink does not inherit it.
+      audioSink.setOffloadMode(AudioSink.OFFLOAD_MODE_DISABLED);
+    }
     try {
       audioSink.flush();
     } finally {
@@ -905,6 +951,7 @@ public class MediaCodecAudioRenderer extends MediaCodecRenderer implements Media
   @Override
   protected void resetCodecStateForRelease() {
     super.resetCodecStateForRelease();
+    codecRequestedFloatOutput = false;
     currentOutputFormat = null;
     clearPendingEncoderPadding();
   }
@@ -1049,8 +1096,7 @@ public class MediaCodecAudioRenderer extends MediaCodecRenderer implements Media
           e,
           inputFormat,
           e.isRecoverable,
-          isBypassEnabled()
-                  && getConfiguration().offloadModePreferred != AudioSink.OFFLOAD_MODE_DISABLED
+          e.isOffload
               ? PlaybackException.ERROR_CODE_AUDIO_TRACK_OFFLOAD_INIT_FAILED
               : PlaybackException.ERROR_CODE_AUDIO_TRACK_INIT_FAILED);
     } catch (WriteException e) {
@@ -1058,8 +1104,7 @@ public class MediaCodecAudioRenderer extends MediaCodecRenderer implements Media
           e,
           format,
           e.isRecoverable,
-          isBypassEnabled()
-                  && getConfiguration().offloadModePreferred != AudioSink.OFFLOAD_MODE_DISABLED
+          e.isOffload
               ? PlaybackException.ERROR_CODE_AUDIO_TRACK_OFFLOAD_WRITE_FAILED
               : PlaybackException.ERROR_CODE_AUDIO_TRACK_WRITE_FAILED);
     } catch (RuntimeException e) {
@@ -1111,7 +1156,7 @@ public class MediaCodecAudioRenderer extends MediaCodecRenderer implements Media
           e,
           e.format,
           e.isRecoverable,
-          isBypassEnabled()
+          e.isOffload
               ? PlaybackException.ERROR_CODE_AUDIO_TRACK_OFFLOAD_WRITE_FAILED
               : PlaybackException.ERROR_CODE_AUDIO_TRACK_WRITE_FAILED);
     }
@@ -1155,6 +1200,11 @@ public class MediaCodecAudioRenderer extends MediaCodecRenderer implements Media
         break;
       case MSG_SET_AUDIO_OUTPUT_PROVIDER:
         audioSink.setAudioOutputProvider((AudioOutputProvider) checkNotNull(message));
+        break;
+      case MSG_QUERY_HAS_AUDIBLE_AUDIO_OUTPUT:
+        @SuppressWarnings("unchecked") // Payload is always a Consumer<Boolean>.
+        Consumer<Boolean> hasAudibleOutputConsumer = (Consumer<Boolean>) checkNotNull(message);
+        hasAudibleOutputConsumer.accept(audioSink.hasAudibleOutput());
         break;
       default:
         super.handleMessage(messageType, message);
@@ -1244,12 +1294,16 @@ public class MediaCodecAudioRenderer extends MediaCodecRenderer implements Media
   @SuppressLint("InlinedApi")
   protected MediaFormat getMediaFormat(
       Format format, String codecMimeType, int codecMaxInputSize, float codecOperatingRate) {
+    Format resolvedFormat = maybeResolveOpusFormat(format);
     MediaFormat mediaFormat = new MediaFormat();
     // Set format parameters that should always be set.
     mediaFormat.setString(MediaFormat.KEY_MIME, codecMimeType);
-    mediaFormat.setInteger(MediaFormat.KEY_CHANNEL_COUNT, format.channelCount);
-    mediaFormat.setInteger(MediaFormat.KEY_SAMPLE_RATE, format.sampleRate);
-    MediaFormatUtil.setCsdBuffers(mediaFormat, format.initializationData);
+    mediaFormat.setInteger(MediaFormat.KEY_CHANNEL_COUNT, resolvedFormat.channelCount);
+    // Preserve the container sample rate in the codec's MediaFormat for platform/vendor decoders;
+    // Opus decoders output 48 kHz PCM regardless, which is negotiated with the sink in
+    // getDecoderOutputPcmFormat().
+    mediaFormat.setInteger(MediaFormat.KEY_SAMPLE_RATE, resolvedFormat.sampleRate);
+    MediaFormatUtil.setCsdBuffers(mediaFormat, resolvedFormat.initializationData);
     // Set codec max values.
     MediaFormatUtil.maybeSetInteger(mediaFormat, MediaFormat.KEY_MAX_INPUT_SIZE, codecMaxInputSize);
     // Set codec configuration values.
@@ -1257,8 +1311,9 @@ public class MediaCodecAudioRenderer extends MediaCodecRenderer implements Media
     if (codecOperatingRate != CODEC_OPERATING_RATE_UNSET) {
       mediaFormat.setFloat(MediaFormat.KEY_OPERATING_RATE, codecOperatingRate);
     }
-    if (MimeTypes.AUDIO_AC4.equals(format.sampleMimeType)) {
-      Pair<Integer, Integer> profileLevel = CodecSpecificDataUtil.getCodecProfileAndLevel(format);
+    if (Objects.equals(resolvedFormat.sampleMimeType, MimeTypes.AUDIO_AC4)) {
+      Pair<Integer, Integer> profileLevel =
+          CodecSpecificDataUtil.getCodecProfileAndLevel(resolvedFormat);
       if (profileLevel != null) {
         MediaFormatUtil.maybeSetInteger(mediaFormat, MediaFormat.KEY_PROFILE, profileLevel.first);
         MediaFormatUtil.maybeSetInteger(mediaFormat, MediaFormat.KEY_LEVEL, profileLevel.second);
@@ -1269,9 +1324,7 @@ public class MediaCodecAudioRenderer extends MediaCodecRenderer implements Media
         mediaFormat.setInteger("ac4-is-sync", 1);
       }
     }
-    if (audioSink.getFormatSupport(
-            Util.getPcmFormat(C.ENCODING_PCM_FLOAT, format.channelCount, format.sampleRate))
-        == AudioSink.SINK_FORMAT_SUPPORTED_DIRECTLY) {
+    if (shouldRequestFloatOutput(resolvedFormat)) {
       mediaFormat.setInteger(MediaFormat.KEY_PCM_ENCODING, AudioFormat.ENCODING_PCM_FLOAT);
     }
     if (SDK_INT >= 32) {
@@ -1281,7 +1334,7 @@ public class MediaCodecAudioRenderer extends MediaCodecRenderer implements Media
       mediaFormat.setInteger(MediaFormat.KEY_IMPORTANCE, max(0, -rendererPriority));
     }
 
-    if (Objects.equals(format.sampleMimeType, MimeTypes.AUDIO_IAMF)) {
+    if (Objects.equals(resolvedFormat.sampleMimeType, MimeTypes.AUDIO_IAMF)) {
       // IAMF can support many different output Layouts, which are communicated to the Media Codec
       // (IAMF Codec2 software decoder) as a channel mask.  We want to choose one appropriate
       // for the current audio output configuration.
@@ -1335,6 +1388,78 @@ public class MediaCodecAudioRenderer extends MediaCodecRenderer implements Media
     }
   }
 
+  private static Format maybeResolveOpusFormat(Format format) {
+    if (!Flags.isEnabled(Flags.FLAG_UNIFIED_DECODER_RENDERER)
+        || !Objects.equals(format.sampleMimeType, MimeTypes.AUDIO_OPUS)) {
+      return format;
+    }
+    int channelCount = format.channelCount;
+    // MP4 OpusSampleEntry can report channelCount = 2 even when the OpusHead/dOps header carries
+    // multichannel audio, so prefer the channel count from the ID header when present.
+    if (!format.initializationData.isEmpty()) {
+      byte[] csd0 = format.initializationData.get(0);
+      int opusHeadOffset = getOpusHeadOffset(csd0);
+      if (opusHeadOffset != C.INDEX_UNSET
+          && csd0.length - opusHeadOffset >= OPUS_ID_HEADER_MIN_SIZE_BYTES) {
+        int headerChannelCount = csd0[opusHeadOffset + 9] & 0xFF;
+        if (headerChannelCount > 0) {
+          channelCount = headerChannelCount;
+        }
+      }
+    }
+    int sampleRate =
+        format.sampleRate == Format.NO_VALUE ? OpusUtil.SAMPLE_RATE : format.sampleRate;
+    if (channelCount == format.channelCount && sampleRate == format.sampleRate) {
+      return format;
+    }
+    return format.buildUpon().setChannelCount(channelCount).setSampleRate(sampleRate).build();
+  }
+
+  private static int getOpusHeadOffset(byte[] csd0) {
+    if (hasAsciiPrefix(csd0, /* offset= */ 0, "OpusHead")) {
+      return 0;
+    }
+    // Android MediaExtractor/MediaFormat can wrap OpusHead in an AOPUSHDR header (8-byte marker +
+    // 8-byte little-endian length).
+    if (hasAsciiPrefix(csd0, /* offset= */ 0, "AOPUSHDR")
+        && hasAsciiPrefix(csd0, /* offset= */ 16, "OpusHead")) {
+      return 16;
+    }
+    return C.INDEX_UNSET;
+  }
+
+  private static boolean hasAsciiPrefix(byte[] bytes, int offset, String prefix) {
+    if (bytes.length - offset < prefix.length()) {
+      return false;
+    }
+    for (int i = 0; i < prefix.length(); i++) {
+      if (bytes[offset + i] != (byte) prefix.charAt(i)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  private boolean shouldRequestFloatOutput(Format resolvedFormat) {
+    // Only request float PCM when it can still be offloaded, so playback stays on 16-bit PCM
+    // offload rather than falling back to a non-offloaded AudioTrack.
+    Format pcmFloatFormat = getDecoderOutputPcmFormat(resolvedFormat, C.ENCODING_PCM_FLOAT);
+    return audioSink.getFormatSupport(pcmFloatFormat) == AudioSink.SINK_FORMAT_SUPPORTED_DIRECTLY
+        && (!Flags.isEnabled(Flags.FLAG_ENABLE_PCM_AUDIO_OFFLOAD)
+            || getConfiguration().offloadModePreferred != AudioSink.OFFLOAD_MODE_PCM_OFFLOAD_ENABLED
+            || (getAudioOffloadSupport(pcmFloatFormat) & AUDIO_OFFLOAD_PCM_SUPPORTED) != 0);
+  }
+
+  private static Format getDecoderOutputPcmFormat(
+      Format resolvedFormat, @C.PcmEncoding int pcmEncoding) {
+    int pcmSampleRate =
+        Flags.isEnabled(Flags.FLAG_UNIFIED_DECODER_RENDERER)
+                && Objects.equals(resolvedFormat.sampleMimeType, MimeTypes.AUDIO_OPUS)
+            ? OpusUtil.SAMPLE_RATE
+            : resolvedFormat.sampleRate;
+    return Util.getPcmFormat(pcmEncoding, resolvedFormat.channelCount, pcmSampleRate);
+  }
+
   /**
    * Returns whether the decoder is known to output PCM samples in VORBIS order, which does not
    * match the channel layout required by AudioTrack.
@@ -1346,6 +1471,11 @@ public class MediaCodecAudioRenderer extends MediaCodecRenderer implements Media
         || codecName.equals("c2.android.opus.decoder")
         || codecName.equals("OMX.google.vorbis.decoder")
         || codecName.equals("c2.android.vorbis.decoder");
+  }
+
+  private static boolean isEncodedOffloadMode(@AudioSink.OffloadMode int offloadMode) {
+    return offloadMode == AudioSink.OFFLOAD_MODE_ENCODED_OFFLOAD_ENABLED_GAPLESS_NOT_REQUIRED
+        || offloadMode == AudioSink.OFFLOAD_MODE_ENCODED_OFFLOAD_ENABLED_GAPLESS_REQUIRED;
   }
 
   private final class AudioSinkListener implements AudioSink.Listener {
